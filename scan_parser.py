@@ -39,6 +39,11 @@
 ИСПОЛЬЗОВАНИЕ:
     python ifrs_parser.py report.pdf output.sqlite [--lang rus+eng]
 """
+import os
+
+# Устанавливаем переменные ДО импорта pymupdf
+os.environ['TESSDATA_PREFIX'] = r'C:\Program Files\Tesseract-OCR\tessdata'
+os.environ['PATH'] = r'C:\Program Files\Tesseract-OCR;' + os.environ.get('PATH', '')
 
 import re
 import csv
@@ -63,7 +68,7 @@ logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler("processing.log", mode='w'),
+        logging.FileHandler("processing.log", mode='w', encoding='utf-8'),
         # logging.StreamHandler()
     ]
 )
@@ -298,7 +303,7 @@ def segment_table_to_records(rows, meta, extraction_method):
                 "value_prior": None,
                 "extraction_method": extraction_method,
             })
-            logger.info(f'Сегмент, добавленный в records: {header_cells[col_idx] if col_idx < len(header_cells) else str(col_idx)}')
+            logger.info(f'Сегмент, добавленный в records ({extraction_method}): {header_cells[col_idx] if col_idx < len(header_cells) else str(col_idx)}')
     return records
 
 
@@ -419,16 +424,18 @@ def extract_tables_text_layer(page):
 
 # ============================================================= OCR-PATH ====
 
-def ocr_words(page, lang="rus+eng", dpi=300):
+def ocr_words(page, lang="rus", dpi=300):
     """OCR страницы через встроенный в PyMuPDF Tesseract — page.get_textpage_ocr()
     сам растеризует страницу и прогоняет через Tesseract, отдавая обычный
     TextPage. full=True, т.к. страница целиком картинка (текстового слоя нет
     вообще, есть только для случаев частичного OCR отдельных участков).
     Дальше page.get_text("words", textpage=tp) работает так же, как на
     обычной текстовой странице — с теми же PDF-пунктами по осям."""
-    tp = page.get_textpage_ocr(flags=3, language=lang, dpi=dpi, full=True)
+    tp = page.get_textpage_ocr(flags=3, language=lang, dpi=dpi, full=False)
     # (x0, y0, x1, y1, "word", block_no, line_no, word_no)
     words = page.get_text("words", textpage=tp)
+    sorted_text = page.get_text("text", textpage=tp, sort=True)
+    logger.info(f'OCR-страница {page.number + 1}, слов: {len(sorted_text)}, 'f'текст: \n{[words[i][4] for i in range(len(words))]}\n')
     return words
 
 
@@ -456,6 +463,7 @@ def words_to_rows(words, x_gap=8.0):
                 cur.append(w)
         cells.append(cur)
         rows.append([" ".join(x["text"] for x in c) for c in cells])
+        logger.info(f'Rows: {rows}')
 
     logger.info(f'Распознано в words to rows: {rows[:10]}...\n')
     max_cols = max((len(r) for r in rows), default=0)
