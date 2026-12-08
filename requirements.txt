@@ -1,0 +1,17 @@
+# Основные зависимости пайплайна парсинга МСФО
+# ВАЖНО: paddlepaddle-gpu и paddleocr[doc-parser] устанавливайте отдельно под вашу версию CUDA,
+# чтобы не перезаписать GPU-сборку в существующем .venv:
+#   pip install paddlepaddle-gpu==3.2.1 -i https://www.paddlepaddle.org.cn/packages/stable/cu129/
+#   pip install -U "paddleocr[doc-parser]>=3.6.0"
+
+pymupdf>=1.25.0
+pymupdf4llm>=0.0.17
+pydantic>=2.0.0
+pandas>=2.2.0
+pyarrow>=17.0.0
+python-dotenv>=1.0.0
+questionary==2.1.1
+selenium>=4.20.0
+openai>=1.50.0
+google-genai>=1.0.0
+pytest>=8.0.0
