@@ -952,10 +952,20 @@ def cmd_parse(
 
     logger.info("Дата публикации (Point-in-Time): %s (источник: %s)", pub_date, pub_source)
 
+    if outcome.validation.errors:
+        logger.warning(
+            "Нерешённые ошибки валидации после %d попыток healing (%s):",
+            outcome.attempts_used,
+            pdf_path.name,
+        )
+        for err in outcome.validation.errors:
+            logger.warning("  [%s / %s] %s", err.scope, err.rule_id, err.message)
+
     inserted = save_report_pit(
         db_path=db_path,
         report=outcome.report,
         publication_date=pub_date,
+        skip_failed_statements=bool(getattr(args, "skip_failed_statements", False)),
     )
 
     tracker = getattr(llm_client, "usage_tracker", None)
@@ -1029,6 +1039,7 @@ def cmd_parse_dir(
             ocr_all_pages=getattr(args, "ocr_all_pages", False),
             extract_only=args.extract_only,
             skip_existing=False,
+            skip_failed_statements=bool(getattr(args, "skip_failed_statements", False)),
             provider=args.provider,
         )
         try:
@@ -1128,6 +1139,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Выполнить только извлечение и роутинг страниц без вызова LLM.",
     )
+    p_parse.add_argument(
+        "--skip-failed-statements",
+        action="store_true",
+        help="Не записывать в SQLite формы со статусом needs_review (защита БД от непроверенных чисел).",
+    )
     p_parse.set_defaults(func=cmd_parse)
 
     p_parse_dir = sub.add_parser(
@@ -1168,6 +1184,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--extract-only",
         action="store_true",
         help="Выполнить только извлечение, роутинг и определение даты без вызова LLM.",
+    )
+    p_parse_dir.add_argument(
+        "--skip-failed-statements",
+        action="store_true",
+        help="Не записывать в SQLite формы со статусом needs_review (защита БД от непроверенных чисел).",
     )
     p_parse_dir.set_defaults(func=cmd_parse_dir)
 

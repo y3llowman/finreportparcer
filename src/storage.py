@@ -155,6 +155,8 @@ def save_report_pit(
     db_path: str | Path,
     report: ParsedIFRSReport,
     publication_date: str,
+    *,
+    skip_failed_statements: bool = False,
 ) -> int:
     """Сохраняет метрики отчета в Point-in-Time SQLite (строго append-only, без перезаписи старых записей).
 
@@ -163,6 +165,8 @@ def save_report_pit(
       `period_months=0` (снимок на дату `period_end`).
     - ОПУ (`income_statement`) и ДДС (`cash_flow`) сохраняются как `period_type='ytd'` с явным
       `period_months` (3 / 6 / 9 / 12) — т.е. нарастающим итогом с начала года, как в первоисточнике.
+    - При `skip_failed_statements=True` формы со статусом `needs_review` не записываются в БД,
+      чтобы непроверенные/искажённые числа не попадали в количественный анализ.
     """
     init_db(db_path)
     created_at = datetime.now(timezone.utc).isoformat()
@@ -184,6 +188,23 @@ def save_report_pit(
         stmt_period = stmt_obj.period_end or period_end
         period_months, period_type = _infer_period_months(statement_type, stmt_obj, stmt_period)
         stmt_status = report.statement_statuses.get(statement_type, report.validation_status)
+
+        if stmt_status == "needs_review":
+            if skip_failed_statements:
+                logger.warning(
+                    "SKIP записи формы `%s` (ticker=%s, period=%s): статус `needs_review` и skip_failed_statements=True.",
+                    statement_type,
+                    ticker,
+                    stmt_period,
+                )
+                continue
+            logger.warning(
+                "ВНИМАНИЕ: запись формы `%s` (ticker=%s, period=%s) со статусом `needs_review` в %s — требуется ручная проверка!",
+                statement_type,
+                ticker,
+                stmt_period,
+                db_path,
+            )
 
         for metric_name, item, scale in iter_statement_metrics(stmt_obj):
             if item.value is None:

@@ -293,8 +293,13 @@ class IncomeStatement(StatementHeader):
         default=None,
         description="Доля в прибыли ассоциированных организаций и совместных предприятий.",
     )
+    fx_gain_loss: MetricItem | None = Field(
+        default=None,
+        description="Прибыль (убыток) от курсовых разниц, нетто (если выделена отдельной строкой).",
+    )
     other_non_operating_income_expense: MetricItem | None = Field(
-        default=None, description="Прочие неоперационные доходы (расходы)."
+        default=None,
+        description="Прочие финансовые / неоперационные доходы (расходы), нетто (кроме курсовых разниц, если они выделены отдельно).",
     )
     profit_before_tax: MetricItem | None = Field(
         default=None, description="Прибыль (убыток) до налогообложения."

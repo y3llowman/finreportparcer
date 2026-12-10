@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>IFRS Point-in-Time Terminal — EDA & Forensic Dashboard</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" charset="utf-8"></script>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Command Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <div class="brand-mark">PiT</div>
+          <div class="brand-text">
+            <span class="brand-title">IFRS Terminal</span>
+            <span class="brand-sub">Point-in-Time EDA &amp; Forensic</span>
+          </div>
+        </div>
+
+        <div class="ticker-switcher-wrap">
+          <div id="tickerPills" class="ticker-pills" role="tablist" aria-label="Доступные тикеры в БД"></div>
+          <select id="tickerSelect" class="control-select" title="Выбрать тикер из БД"></select>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <label class="control-group" title="Point-in-Time срез без look-ahead bias">
+          <span class="control-label">Срез PiT</span>
+          <select id="asOfSelect" class="control-select">
+            <option value="">Актуальный (все даты)</option>
+          </select>
+        </label>
+
+        <div class="segmented" role="group" aria-label="Единицы измерения">
+          <button id="unitMlnBtn" class="seg-btn active" data-unit="mln">млн ₽</button>
+          <button id="unitBlnBtn" class="seg-btn" data-unit="bln">млрд ₽</button>
+        </div>
+
+        <button id="refreshMoexBtn" class="btn btn-secondary" title="Подгрузить/обновить котировки с MOEX ISS">
+          ↻ MOEX
+        </button>
+        <button id="exportCsvBtn" class="btn btn-primary" title="Скачать Point-in-Time срез в CSV">
+          ↓ CSV
+        </button>
+      </div>
+    </header>
+
+    <!-- Loading Overlay -->
+    <div id="loadingBar" class="loading-bar hidden"></div>
+
+    <!-- Main Container -->
+    <main class="main-container">
+      <!-- Company Hero Banner & KPI Strip -->
+      <section class="hero-card">
+        <div class="hero-header">
+          <div class="hero-identity">
+            <div class="hero-title-row">
+              <h1 id="heroCompanyName">Загрузка...</h1>
+              <span id="heroTickerBadge" class="badge badge-cyan">—</span>
+              <span id="heroSectorBadge" class="badge badge-muted">—</span>
+            </div>
+            <div id="heroMetaLine" class="hero-meta"></div>
+          </div>
+          <div id="heroBadges" class="hero-status-badges"></div>
+        </div>
+
+        <div id="kpiGrid" class="kpi-grid"></div>
+      </section>
+
+      <!-- Section Navigation Tabs -->
+      <nav class="nav-tabs" id="navTabs" role="tablist">
+        <button class="nav-tab active" data-tab="overview">1. Траектория МСФО</button>
+        <button class="nav-tab" data-tab="forensic">2. Форензик и Аудит</button>
+        <button class="nav-tab" data-tab="scoring">3. Altman &amp; Piotroski</button>
+        <button class="nav-tab" data-tab="valuation">4. Оценка и Monte Carlo</button>
+        <button class="nav-tab" data-tab="market">5. Рынок и Event Study</button>
+        <button class="nav-tab" data-tab="correlations">6. Корреляции и OLS</button>
+        <button class="nav-tab" data-tab="benchmark">7. Бенчмаркинг</button>
+        <button class="nav-tab" data-tab="explorer">8. Таблица БД (PiT)</button>
+      </nav>
+
+      <!-- TAB 1: Overview & Financial Trajectory -->
+      <section id="tab-overview" class="tab-panel active">
+        <div class="chart-grid-2">
+          <div class="panel-card">
+            <div class="panel-head">
+              <h3>Масштаб бизнеса и прибыль</h3>
+              <span class="panel-sub" id="chartScaleSub">Годовые периоды и LTM</span>
+            </div>
+            <div id="chartScale" class="plot-box"></div>
+          </div>
+          <div class="panel-card">
+            <div class="panel-head">
+              <h3>Динамика маржинальности (%)</h3>
+              <span class="panel-sub">Валовая / EBITDA / EBIT / Чистая (вкл. H1 и H2*)</span>
+            </div>
+            <div id="chartMargins" class="plot-box"></div>
+          </div>
+          <div class="panel-card">
+            <div class="panel-head">
+              <h3>Денежные потоки (OCF / CapEx / FCF)</h3>
+              <span class="panel-sub">Конверсия прибыли в реальный кэш</span>
+            </div>
+            <div id="chartCashFlow" class="plot-box"></div>
+          </div>
+          <div class="panel-card">
+            <div class="panel-head">
+              <h3>Баланс, Долг и Леверидж</h3>
+              <span class="panel-sub">Активы, капитал, долг, кэш и Net Debt / EBITDA</span>
+            </div>
+            <div id="chartBalance" class="plot-box"></div>
+          </div>
+        </div>
+
+        <!-- Debt Note Conditional Section -->
+        <div id="debtNoteSection" class="chart-grid-2 hidden" style="margin-top: 16px;">
+          <div class="panel-card">
+            <div class="panel-head">
+              <h3>Примечание по долгу: структура ставок</h3>
+              <span class="panel-sub" id="debtNotePeriodSub">Фиксированная vs Плавающая ставка</span>
+            </div>
+            <div id="chartDebtRates" class="plot-box plot-box-sm"></div>
+          </div>
+          <div class="panel-card">
+            <div class="panel-head">
+              <h3>График погашения долгосрочного долга</h3>
+              <span class="panel-sub">Распределение по срокам погашения</span>
+            </div>
+            <div id="chartDebtMaturity" class="plot-box plot-box-sm"></div>
+          </div>
+        </div>
+
+        <div class="panel-card" style="margin-top: 16px;">
+          <div class="panel-head">
+            <h3>Сводная финансовая таблица МСФО (включая H2* standalone и LTM)</h3>
+            <span class="panel-sub" id="finTableUnitHint">Значения в млн ₽</span>
+          </div>
+          <div class="table-scroll">
+            <table id="finSummaryTable" class="data-table"></table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: Forensic & Data Audit -->
+      <section id="tab-forensic" class="tab-panel">
+        <div id="forensicNotesBox" class="callout-card hidden"></div>
+
+        <div class="chart-grid-2">
+          <div class="panel-card">
+            <div class="panel-head">
+              <h3>Качество прибыли: Sloan Accruals и Cash Conversion</h3>
+              <span class="panel-sub">Опасная зона начислений &gt; ±10% от активов</span>
+            </div>
+            <div id="chartSloan" class="plot-box"></div>
+          </div>
+          <div class="panel-card">
+            <div class="panel-head">
+              <h3 id="chartForensicRightTitle">Цикл оборотного капитала (CCC) / Структура капитала</h3>
+              <span class="panel-sub" id="chartForensicRightSub">DSO / DIO / DPO или декомпозиция капитала</span>
+            </div>
+            <div id="chartForensicRight" class="plot-box"></div>
+          </div>
+        </div>
+
+        <div class="panel-card" style="margin-top: 16px;">
+          <div class="panel-head">
+            <h3>Форензик-таблица по периодам</h3>
+            <span class="panel-sub">Начисления, оборотный капитал, ОНА и краткосрочность обязательств</span>
+          </div>
+          <div class="table-scroll">
+            <table id="forensicTable" class="data-table"></table>
+          </div>
+        </div>
+
+        <div class="panel-card" style="margin-top: 16px;">
+          <div class="panel-head">
+            <h3>Живой детерминированный аудит отчётов (src.validator)</h3>
+            <span class="panel-sub" id="auditSummarySub">Проверка балансовых тождеств и кросс-увязок</span>
+          </div>
+          <div class="table-scroll">
+            <table id="auditTable" class="data-table"></table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: Credit Scoring (Altman Z'' & Piotroski F-Score) -->
+      <section id="tab-scoring" class="tab-panel">
+        <div class="score-hero-grid" id="scoreHeroGrid"></div>
+
+        <div class="chart-grid-2" style="margin-top: 16px;">
+          <div class="panel-card">
+            <div class="panel-head">
+              <h3>Altman Z''-Score (Emerging Markets)</h3>
+              <span class="panel-sub">Безопасная &gt;5.85 | Серая 4.15–5.85 | Дистресс &lt;4.15</span>
+            </div>
+            <div id="chartAltman" class="plot-box"></div>
+          </div>
+          <div class="panel-card">
+            <div class="panel-head">
+              <h3>Рентабельность капитала и стоимость долга (%)</h3>
+              <span class="panel-sub">ROE, ROA, ROIC и эфф. ставка долга vs КС ЦБ</span>
+            </div>
+            <div id="chartEfficiency" class="plot-box"></div>
+          </div>
+        </div>
+
+        <div class="panel-card" style="margin-top: 16px;">
+          <div class="panel-head">
+            <h3>Чек-лист Piotroski F-Score (9 критериев)</h3>
+            <span class="panel-sub" id="piotroskiSub">Сравнение последнего отчёта с предыдущим</span>
+          </div>
+          <div id="piotroskiChecklist" class="checklist-grid"></div>
+        </div>
+      </section>
+
+      <!-- TAB 4: Valuation, Sensitivity & Monte Carlo -->
+      <section id="tab-valuation" class="tab-panel">
+        <div class="panel-card sim-controls-card">
+          <div class="panel-head">
+            <h3>Интерактивные допущения модели оценки и Monte Carlo</h3>
+            <div class="sim-head-actions">
+              <button id="simResetBtn" class="btn btn-secondary btn-sm">Сбросить</button>
+              <button id="simRunBtn" class="btn btn-primary btn-sm">▶ Пересчитать (10 000 симуляций)</button>
+            </div>
+          </div>
+          <div class="sim-grid">
+            <label class="sim-field">
+              <span>Выручка база (млн ₽)</span>
+              <input id="simRev" type="number" step="100" />
+            </label>
+            <label class="sim-field">
+              <span>EBITDA-маржа (%)</span>
+              <input id="simMargin" type="number" step="0.5" min="1" max="85" />
+            </label>
+            <label class="sim-field">
+              <span>Ключевая ставка ЦБ (%)</span>
+              <input id="simKs" type="number" step="0.5" min="4" max="30" />
+            </label>
+            <label class="sim-field">
+              <span>Целевой EV / EBITDA (x)</span>
+              <input id="simMult" type="number" step="0.2" min="1.5" max="15" />
+            </label>
+            <label class="sim-field">
+              <span>Валовый долг (млн ₽)</span>
+              <input id="simDebt" type="number" step="100" min="0" />
+            </label>
+            <label class="sim-field">
+              <span>Кэш (млн ₽)</span>
+              <input id="simCash" type="number" step="100" min="0" />
+            </label>
+            <label class="sim-field">
+              <span>Payout Ratio (%)</span>
+              <input id="simPayout" type="number" step="5" min="0" max="100" />
+            </label>
+            <label class="sim-field">
+              <span>Текущая цена акции (₽)</span>
+              <input id="simPrice" type="number" step="0.5" min="0.1" />
+            </label>
+          </div>
+        </div>
+
+        <div class="chart-grid-2" style="margin-top: 16px;">
+          <div class="panel-card">
+            <div class="panel-head">
+              <h3>Матрица чувствительности: КС ЦБ × EBITDA-маржа</h3>
+              <div class="segmented segmented-sm">
+                <button id="sensModeNp" class="seg-btn active" data-mode="np">Чистая прибыль</button>
+                <button id="sensModeDy" class="seg-btn" data-mode="dy">Див. доходность %</button>
+              </div>
+            </div>
+            <div id="chartSensitivity" class="plot-box"></div>
+          </div>
+          <div class="panel-card">
+            <div class="panel-head">
+              <h3>Monte Carlo (10 000 симуляций): Справедливая цена акции</h3>
+              <span class="panel-sub">Распределение в 3 режимах (Базовый / Оптимистичный / Стресс)</span>
+            </div>
+            <div id="chartMonteCarlo" class="plot-box"></div>
+          </div>
+        </div>
+
+        <div class="panel-card" style="margin-top: 16px;">
+          <div class="panel-head">
+            <h3>Квантили справедливой стоимости (Monte Carlo)</h3>
+            <span class="panel-sub">Оценка потенциала и вероятности апсайда к текущей цене</span>
+          </div>
+          <div class="table-scroll">
+            <table id="mcTable" class="data-table"></table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: MOEX Market & Multi-Event Study -->
+      <section id="tab-market" class="tab-panel">
+        <div id="marketUnavailableBox" class="empty-state-card hidden"></div>
+        <div id="marketContent">
+          <div id="marketKpiGrid" class="kpi-grid kpi-grid-4"></div>
+
+          <div class="panel-card" style="margin-top: 16px;">
+            <div class="panel-head">
+              <h3>Нормированная динамика котировок MOEX (база = 100) и даты публикации МСФО</h3>
+              <span class="panel-sub">Вертикальные пунктиры — Point-in-Time даты публикации из SQLite</span>
+            </div>
+            <div id="chartMarketNorm" class="plot-box plot-box-tall"></div>
+          </div>
+
+          <div class="chart-grid-2" style="margin-top: 16px;">
+            <div class="panel-card">
+              <div class="panel-head">
+                <h3>Глубина просадки (Drawdown %) и дневные обороты</h3>
+                <span class="panel-sub">Оценка ликвидности и рыночного риска</span>
+              </div>
+              <div id="chartDrawdown" class="plot-box"></div>
+            </div>
+            <div class="panel-card">
+              <div class="panel-head">
+                <h3>Multi-Event Study: CAR [-10; +20] вокруг публикаций МСФО</h3>
+                <span class="panel-sub">Кумулятивная аномальная доходность сверх IMOEX (центр T=0)</span>
+              </div>
+              <div id="chartEventStudy" class="plot-box"></div>
+            </div>
+          </div>
+
+          <div class="panel-card" style="margin-top: 16px;">
+            <div class="panel-head">
+              <h3>Таблица реакций на публикации МСФО (PEAD / Event Study)</h3>
+              <span class="panel-sub">CAR (%) через 1, 5, 10 и 20 торговых дней после даты публикации</span>
+            </div>
+            <div class="table-scroll">
+              <table id="eventTable" class="data-table"></table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 6: Correlations & Multifactor OLS -->
+      <section id="tab-correlations" class="tab-panel">
+        <div id="corrUnavailableBox" class="empty-state-card hidden"></div>
+        <div id="corrContent">
+          <div class="chart-grid-2">
+            <div class="panel-card">
+              <div class="panel-head">
+                <h3>Кросс-рыночная матрица корреляций</h3>
+                <span class="panel-sub" id="corrMatrixSub">Недельные доходности (общие торговые дни)</span>
+              </div>
+              <div id="chartCorrMatrix" class="plot-box plot-box-tall"></div>
+            </div>
+            <div class="panel-card">
+              <div class="panel-head">
+                <h3>Рейтинг корреляций с индексами и аналогами</h3>
+                <span class="panel-sub">Pearson (нед. / дн.) и бета-коэффициенты</span>
+              </div>
+              <div id="chartCorrBars" class="plot-box plot-box-tall"></div>
+            </div>
+          </div>
+
+          <div class="panel-card" style="margin-top: 16px;">
+            <div class="panel-head">
+              <h3>Скользящая бета и корреляция к IMOEX</h3>
+              <span class="panel-sub" id="rollingBetaSub">Окно 60 торговых дней</span>
+            </div>
+            <div id="chartRollingBeta" class="plot-box"></div>
+          </div>
+
+          <div class="chart-grid-2" style="margin-top: 16px;">
+            <div class="panel-card">
+              <div class="panel-head">
+                <h3>Многофакторная OLS-регрессия (дневная)</h3>
+                <span class="panel-sub" id="olsDailySub">—</span>
+              </div>
+              <div class="table-scroll">
+                <table id="olsDailyTable" class="data-table"></table>
+              </div>
+            </div>
+            <div class="panel-card">
+              <div class="panel-head">
+                <h3>Многофакторная OLS-регрессия (недельная)</h3>
+                <span class="panel-sub" id="olsWeeklySub">—</span>
+              </div>
+              <div class="table-scroll">
+                <table id="olsWeeklyTable" class="data-table"></table>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 7: Peer Benchmarking & Cross-DB Comparison -->
+      <section id="tab-benchmark" class="tab-panel">
+        <div id="peerChartsWrap" class="chart-grid-2">
+          <div class="panel-card">
+            <div class="panel-head">
+              <h3>Карта позиционирования: EBITDA-маржа vs Net Debt / EBITDA</h3>
+              <span class="panel-sub">Размер пузыря = масштаб выручки; пунктиры = медианы сектора</span>
+            </div>
+            <div id="chartPeerScatter" class="plot-box"></div>
+          </div>
+          <div class="panel-card">
+            <div class="panel-head">
+              <h3>Эволюция EBITDA-маржи: 2025 → 2026 (%)</h3>
+              <span class="panel-sub">Сравнение компании с сектором и цепочкой поставок</span>
+            </div>
+            <div id="chartPeerMarginShift" class="plot-box"></div>
+          </div>
+        </div>
+
+        <div id="sectorPeerTableCard" class="panel-card" style="margin-top: 16px;">
+          <div class="panel-head">
+            <h3>Таблица отраслевых аналогов</h3>
+            <span class="panel-sub" id="peerMediansSub">—</span>
+          </div>
+          <div class="table-scroll">
+            <table id="sectorPeerTable" class="data-table"></table>
+          </div>
+        </div>
+
+        <div class="panel-card" style="margin-top: 16px;">
+          <div class="panel-head">
+            <h3>Сравнение всех тикеров в текущей SQLite БД</h3>
+            <span class="panel-sub">Кликните по строке, чтобы переключиться на тикер</span>
+          </div>
+          <div class="table-scroll">
+            <table id="dbComparisonTable" class="data-table"></table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 8: Raw SQLite Explorer -->
+      <section id="tab-explorer" class="tab-panel">
+        <div class="panel-card">
+          <div class="panel-head explorer-head">
+            <div>
+              <h3>Point-in-Time обозреватель метрик SQLite</h3>
+              <span class="panel-sub" id="explorerCountSub">—</span>
+            </div>
+            <div class="explorer-filters">
+              <input id="explorerSearch" type="search" class="control-input" placeholder="Поиск по метрике или строке PDF..." />
+              <select id="explorerStmtFilter" class="control-select">
+                <option value="">Все формы</option>
+              </select>
+              <select id="explorerPeriodFilter" class="control-select">
+                <option value="">Все периоды</option>
+              </select>
+            </div>
+          </div>
+          <div class="table-scroll table-scroll-tall">
+            <table id="explorerTable" class="data-table"></table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

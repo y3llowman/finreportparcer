@@ -24,7 +24,9 @@ VISION_HEALING_SYSTEM_PROMPT = (
 РЕЖИМ ВИЗУАЛЬНОГО САМОИСПРАВЛЕНИЯ (VISION FALLBACK):
 - Тебе переданы: (1) оригинальное изображение страницы финансовой отчетности (PNG), (2) ранее извлеченный JSON с ошибками OCR/сдвига колонок, (3) список точных математических расхождений от детерминированного валидатора.
 - Истиной является ТОЛЬКО изображение таблицы! Не доверяй ранее извлеченному JSON там, где OCR потерял названия строк или сдвинул колонки.
-- Внимательно проследи соответствие каждой строки её числовой колонке САМОГО СВЕЖЕГО (самого позднего по дате) периода — обязательно сверь год/дату в заголовке столбца и не бери сравнительный прошлый период.
+- Внимательно проследи соответствие каждой строки её числовой колонке САМОГО СВЕЖЕГО (самого позднего по дате) периода — обязательно сверь год/дату в заголовке столбца и не бери сравнительный прошлый период (включая 2-й и 3-й столбцы!).
+- Если на изображении блок строк закрыт плашкой «Информация не подлежит раскрытию / Сведения не раскрываются» (ПП РФ № 1102 / № 1587) — ОБЯЗАТЕЛЬНО ставь `null` для всех закрытых строк и `is_redacted = true`! НЕ подставляй в закрытую строку число из чужого столбца, из строки «Итого» или из промежуточной строки («до уплаты налогов и процентов»).
+- Если в колонке самого свежего периода стоит прочерк `-` / `—` или пусто, а число стоит только в колонке прошлого года — ставь `null`!
 - По-прежнему СТРОГО ЗАПРЕЩЕНО придумывать или вычислять суммы — переноси только реально напечатанные на изображении числа!
 """
 )
@@ -45,8 +47,19 @@ class HealingOutcome:
 def _select_statements_to_heal(
     issues: list[ValidationIssue],
     routed_pages: dict[str, list[int]],
+    *,
+    attempt: int = 1,
+    report: ParsedIFRSReport | None = None,
 ) -> list[StatementType]:
-    """Определяет, какие формы нужно перепарсить через Vision LLM (только по критическим ошибкам `error`)."""
+    """Определяет, какие формы нужно перепарсить через Vision LLM (только по критическим ошибкам `error`).
+
+    Логика межтабличных (`cross_statement`) ошибок:
+    - Если `cross_cf_cash_end_eq_bs_cash` сработал при закрытом Балансе (`bs.is_redacted`) ИЛИ сильном
+      расхождении (>50%), Баланс включается в healing СРАЗУ на 1-й попытке (иначе ложное число в Балансе
+      вроде чужой колонки 2021 г. никогда не исправится, пока чинится только ДДС!).
+    - На попытке `attempt >= 2` (эскалация) для любой неустранённой `cross_statement` ошибки перепарсиваются
+      ВСЕ затронутые формы (`affected_statements`), а не только secondary.
+    """
     hard_issues = [i for i in issues if i.severity == "error"]
     direct_failing: set[str] = set()
     for issue in hard_issues:
@@ -55,10 +68,31 @@ def _select_statements_to_heal(
 
     targets: set[str] = set(direct_failing)
 
+    bs_redacted = bool(
+        report is not None
+        and report.balance_sheet is not None
+        and getattr(report.balance_sheet, "is_redacted", False)
+    )
+
     for issue in hard_issues:
         if issue.scope != "cross_statement":
             continue
         affected = [s for s in issue.affected_statements if s in STATEMENT_SCHEMAS]
+        if attempt >= 2:
+            # Эскалация: на 2-й+ попытке чиним ВСЕ затронутые формы
+            targets.update(affected)
+            continue
+        if issue.rule_id == "cross_cf_cash_end_eq_bs_cash":
+            # При расхождении кэша BS vs CF (особенно в закрытом Балансе или при кратном расхождении)
+            # чиним обе стороны, чтобы не зациклиться на исправном ДДС при битом Балансе
+            large_gap = (
+                issue.expected is not None
+                and issue.actual is not None
+                and abs(issue.expected - issue.actual) > max(abs(issue.actual), 1.0) * 0.5
+            )
+            if bs_redacted or large_gap:
+                targets.update(affected)
+                continue
         if any(s in direct_failing for s in affected):
             continue
         secondary = [s for s in affected if s in ("cash_flow", "debt_note")]
@@ -169,7 +203,12 @@ def validate_and_heal(
     healed_statements: list[str] = []
 
     for attempt in range(1, max_attempts + 1):
-        targets = _select_statements_to_heal(validation.issues, report.routed_pages)
+        targets = _select_statements_to_heal(
+            validation.issues,
+            report.routed_pages,
+            attempt=attempt,
+            report=report,
+        )
         if not targets:
             logger.warning(
                 "Нет страниц в routed_pages для автоматического исправления ошибок (попытка %d).",

@@ -15,7 +15,11 @@ from typing import Any, Literal
 
 import pandas as pd
 import pymupdf
-import pymupdf4llm
+
+try:
+    import pymupdf4llm  # type: ignore
+except ImportError:  # pragma: no cover - optional when only OCR/date utilities are used
+    pymupdf4llm = None  # type: ignore
 
 from src.text_repair import (
     EdgeClippingInfo,
@@ -403,7 +407,40 @@ def _detect_scan_pages_with_tables(
 _SHARED_PADDLE_OCR: Any | None = None
 
 _NUM_CELL_RE = re.compile(r"^[\(\-\–\—]?\d[\d\s,.\u00a0]*\)?$")
-_COL_HEADER_RE = re.compile(r"^(20\d{2}\s*г?\.?|на\s+\d{1,2}\s+[а-яё]+)", re.IGNORECASE)
+_COL_HEADER_RE = re.compile(
+    r"^(?:20\d{2}\s*(?:г\.?|год)?|(?:на\s+)?\d{1,2}\s+[а-яё]+\s+20\d{2}(?:\s*г\.?|\s*года)?|"
+    r"за\s+(?:шесть|три|девять|двенадцать|\d+)\s+месяц\w*)",
+    re.IGNORECASE,
+)
+
+
+def _cluster_column_centers_1d(xs: list[float], k: int, min_gap: float) -> list[float]:
+    """Разбивает отсортированный список X-центров на `k` (2 или 3) кластера по наибольшим разрывам."""
+    if len(xs) < k:
+        return []
+    s = sorted(xs)
+    gaps = [(s[i + 1] - s[i], i) for i in range(len(s) - 1)]
+    gaps.sort(key=lambda g: g[0], reverse=True)
+    # Выбираем k-1 наибольших разрывов, каждый >= min_gap
+    split_indices: list[int] = []
+    for gap_val, idx in gaps:
+        if gap_val < min_gap:
+            break
+        split_indices.append(idx)
+        if len(split_indices) == k - 1:
+            break
+    if len(split_indices) != k - 1:
+        return []
+    split_indices.sort()
+    clusters: list[list[float]] = []
+    start = 0
+    for sp in split_indices:
+        clusters.append(s[start : sp + 1])
+        start = sp + 1
+    clusters.append(s[start:])
+    if any(not cl for cl in clusters):
+        return []
+    return [sum(cl) / len(cl) for cl in clusters]
 
 
 def _get_shared_paddle_ocr() -> Any:
@@ -489,66 +526,85 @@ def format_paddleocr_boxes_to_markdown(res_dict: dict[str, Any]) -> str:
                 cells.append((x0, x1, txt))
         merged_rows.append(cells)
 
-    # 3. Определяем, является ли таблица на странице 2-колоночной числовой формой МСФО
-    #    (игнорируем короткую колонку `Прим.` левее 50% ширины, и не схлопываем 3+ колоночные таблицы)
+    # 3. Определяем X-центры числовых колонок (поддерживаем 2- и 3-колоночные формы МСФО,
+    #    включая сильно зацензуренные таблицы по ПП РФ № 1102 с опорой на шапку дат/годов!)
     right_num_counts: Counter[int] = Counter()
-    right_num_x: list[float] = []
+    right_num_x_by_k: dict[int, list[float]] = {2: [], 3: []}
+    header_col_x: list[float] = []
+    note_col_xs: list[float] = []
     for cells in merged_rows:
-        nums_right = [c for c in cells if c[0] >= max_x * 0.45 and _NUM_CELL_RE.match(c[2])]
+        for c in cells:
+            if re.match(r"^(?:прим\.?|примечани[ея]|note[s]?)$", c[2].strip(), re.IGNORECASE):
+                note_col_xs.append(0.5 * (c[0] + c[1]))
+        nums_right = [c for c in cells if c[0] >= max_x * 0.42 and _NUM_CELL_RE.match(c[2])]
+        hdrs_right = [c for c in cells if c[0] >= max_x * 0.42 and _COL_HEADER_RE.match(c[2])]
+        if len(hdrs_right) in (2, 3):
+            for c in hdrs_right:
+                header_col_x.append(0.5 * (c[0] + c[1]))
         if len(nums_right) >= 2:
-            # Отсекаем короткий номер примечания, если он стоит заметно левее двух числовых колонок
-            if len(nums_right) == 3 and len(re.sub(r"\D", "", nums_right[0][2])) <= 2:
+            # Отсекаем короткий номер примечания, если он стоит заметно левее числовых колонок
+            if len(nums_right) in (3, 4) and len(re.sub(r"\D", "", nums_right[0][2])) <= 2 and nums_right[0][0] < max_x * 0.62:
+                note_col_xs.append(0.5 * (nums_right[0][0] + nums_right[0][1]))
                 data_nums = nums_right[1:]
             else:
                 data_nums = nums_right
-            right_num_counts[len(data_nums)] += 1
-            if len(data_nums) == 2:
+            k_cnt = len(data_nums)
+            right_num_counts[k_cnt] += 1
+            if k_cnt in (2, 3):
                 for c in data_nums:
-                    right_num_x.append(0.5 * (c[0] + c[1]))
+                    right_num_x_by_k[k_cnt].append(0.5 * (c[0] + c[1]))
 
     col_centers: list[float] = []
-    is_two_col_table = (
-        right_num_counts.get(2, 0) >= 3
-        and right_num_counts.get(2, 0) >= sum(v for k, v in right_num_counts.items() if k >= 3)
-    )
-    if is_two_col_table and len(right_num_x) >= 6:
-        xs = sorted(right_num_x)
-        best_gap = 0.0
-        best_idx = -1
-        lo = max(1, len(xs) // 5)
-        hi = len(xs) - max(1, len(xs) // 5)
-        for i in range(lo, hi):
-            gap = xs[i + 1] - xs[i]
-            if gap > best_gap:
-                best_gap = gap
-                best_idx = i
-        if best_idx > 0 and best_gap >= med_h * 1.5:
-            c1 = sum(xs[: best_idx + 1]) / (best_idx + 1)
-            c2 = sum(xs[best_idx + 1 :]) / (len(xs) - best_idx - 1)
-            col_centers = [c1, c2]
+    min_col_gap = max(med_h * 1.5, max_x * 0.06)
+    cnt2 = right_num_counts.get(2, 0)
+    cnt3 = right_num_counts.get(3, 0)
+    cnt4p = sum(v for k, v in right_num_counts.items() if k >= 4)
+
+    if cnt3 >= 2 and cnt3 >= cnt2 and cnt3 >= cnt4p:
+        col_centers = _cluster_column_centers_1d(right_num_x_by_k[3], 3, min_col_gap)
+    elif cnt2 >= 2 and cnt2 >= cnt4p:
+        col_centers = _cluster_column_centers_1d(right_num_x_by_k[2], 2, min_col_gap)
+    elif cnt2 == 1 and len(header_col_x) >= 2:
+        # Сильно зацензуренная 2-колоночная таблица (например, ДДС с 1 открытой строкой + шапка `2023 | 2022`)
+        col_centers = _cluster_column_centers_1d(right_num_x_by_k[2] + header_col_x, 2, min_col_gap)
+    elif len(header_col_x) >= 2 and cnt4p == 0:
+        target_k = 3 if (len(header_col_x) % 3 == 0 and len(header_col_x) >= 3) else 2
+        col_centers = _cluster_column_centers_1d(header_col_x, target_k, min_col_gap)
+
+    note_col_center: float | None = None
+    if note_col_xs and col_centers:
+        valid_notes = [x for x in note_col_xs if x < col_centers[0] - min_col_gap * 0.5]
+        if valid_notes:
+            valid_notes.sort()
+            note_col_center = valid_notes[len(valid_notes) // 2]
 
     lines: list[str] = []
+    n_cols = len(col_centers)
     for cells in merged_rows:
-        if len(col_centers) == 2:
+        if n_cols in (2, 3):
             left_parts: list[str] = []
-            col_slots: list[list[str]] = [[], []]
+            col_slots: list[list[str]] = [[] for _ in range(n_cols)]
             has_num_slot = False
-            col_boundary_left = col_centers[0] - (col_centers[1] - col_centers[0]) * 0.55
+            col_step = col_centers[1] - col_centers[0]
+            col_boundary_left = col_centers[0] - min(col_step * 0.48, max_x * 0.14)
+            if note_col_center is not None:
+                col_boundary_left = max(col_boundary_left, 0.5 * (note_col_center + col_centers[0]))
             for x0, x1, txt in cells:
                 xc = 0.5 * (x0 + x1)
                 if xc >= col_boundary_left and (
-                    _NUM_CELL_RE.match(txt) or _COL_HEADER_RE.match(txt)
+                    _NUM_CELL_RE.match(txt) or _COL_HEADER_RE.match(txt) or txt in ("-", "–", "—")
                 ):
-                    slot_idx = 0 if abs(xc - col_centers[0]) <= abs(xc - col_centers[1]) else 1
-                    col_slots[slot_idx].append(txt)
+                    slot_idx = min(range(n_cols), key=lambda idx: abs(xc - col_centers[idx]))
+                    if txt not in ("-", "–", "—"):
+                        col_slots[slot_idx].append(txt)
                     has_num_slot = True
                 else:
                     left_parts.append(txt)
             if has_num_slot:
                 left_str = " | ".join(left_parts)
-                s0 = " ".join(col_slots[0]) if col_slots[0] else "—"
-                s1 = " ".join(col_slots[1]) if col_slots[1] else "—"
-                lines.append(f"{left_str} | {s0} | {s1}" if left_str else f"| {s0} | {s1}")
+                slot_strs = [" ".join(s) if s else "—" for s in col_slots]
+                joined_slots = " | ".join(slot_strs)
+                lines.append(f"{left_str} | {joined_slots}" if left_str else f"| {joined_slots}")
                 continue
         lines.append(" | ".join(c[2] for c in cells))
 
@@ -850,6 +906,10 @@ def extract_document(
     text_md_map: dict[int, str] = {}
     orientation_map: dict[int, int] = {}
     if text_indices:
+        if pymupdf4llm is None:
+            raise ImportError(
+                "Пакет `pymupdf4llm` не установлен; установите его (`pip install pymupdf4llm`) для извлечения текстовых страниц PDF."
+            )
         normal_text_indices: list[int] = []
         rotated_text_pages: list[tuple[int, int]] = []
         with pymupdf.open(str(pdf)) as src_doc:
@@ -1151,14 +1211,44 @@ def extract_publication_date_from_document(
                 elif idx < 10:
                     generic_hits.append(iso)
 
-    if approval_hits:
-        return max(approval_hits), "pdf:утверждение руководством"
-    if auditor_hits:
-        return max(auditor_hits), "pdf:аудиторское заключение"
+    meta_date = extract_pdf_metadata_date(pdf_path)
+
+    # Строгий Point-in-Time принцип (МСА 560/700): отчётность не может быть опубликована раньше
+    # подписания аудиторского заключения И утверждения руководством. Кроме того, на формах ОПУ
+    # день месяца часто вписан от руки (OCR читает "27 апреля" -> "2 апреля", "25 апреля" -> "5 апреля"),
+    # тогда как дата аудиторского заключения печатная. Поэтому берём максимум из официальных дат!
+    official_hits: list[tuple[str, str]] = (
+        [(d, "pdf:утверждение руководством") for d in approval_hits]
+        + [(d, "pdf:аудиторское заключение") for d in auditor_hits]
+    )
+    if official_hits:
+        best_iso, best_src = max(official_hits, key=lambda x: x[0])
+        # Защита от рукописного недочита первой цифры дня (например, "25 апреля" -> "5 апреля",
+        # "27 апреля" -> "2 апреля"), если аудиторская дата не найдена, а creationDate в том же месяце позже на >=10 дней
+        if not auditor_hits and meta_date and _is_after_period(meta_date):
+            try:
+                d_best = date.fromisoformat(best_iso)
+                d_meta = date.fromisoformat(meta_date)
+                if (
+                    d_best.day <= 9
+                    and d_meta > d_best
+                    and (d_meta - d_best).days <= 35
+                    and (d_meta - d_best).days >= 10
+                ):
+                    logger.warning(
+                        "Подозрение на рукописный недочит дня в дате утверждения (%s vs pdf metadata %s) -> используем %s (без look-ahead bias).",
+                        best_iso,
+                        meta_date,
+                        meta_date,
+                    )
+                    return meta_date, "pdf:metadata(creationDate,коррекция рукописной даты)"
+            except ValueError:
+                pass
+        return best_iso, best_src
+
     if signatory_hits:
         return max(signatory_hits), "pdf:подписи на формах"
 
-    meta_date = extract_pdf_metadata_date(pdf_path)
     if meta_date and _is_after_period(meta_date):
         return meta_date, "pdf:metadata(creationDate)"
 

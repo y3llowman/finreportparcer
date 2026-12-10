@@ -255,18 +255,18 @@ def validate_balance_sheet(
             affected_statements=affected,
         )
 
-    # 5. Компоненты капитала акционеров (мягкая проверка на сдвиг строк внутри блока Капитал)
+    # 5. Компоненты капитала акционеров (проверка на сдвиг строк или пропуск Накопленной прибыли/убытка)
     share_cap = _val(bs.share_capital)
     retained = _val(bs.retained_earnings_and_reserves)
+    treasury = _val(bs.treasury_shares) or 0.0
+    perpetual = _val(bs.perpetual_bonds) or 0.0
+    target_owners = (
+        eq_owners
+        if eq_owners is not None
+        else (total_equity - nci if total_equity is not None and nci is not None else total_equity)
+    )
     if share_cap is not None and retained is not None:
-        treasury = _val(bs.treasury_shares) or 0.0
-        perpetual = _val(bs.perpetual_bonds) or 0.0
         comp_sum = share_cap + treasury + perpetual + retained
-        target_owners = (
-            eq_owners
-            if eq_owners is not None
-            else (total_equity - nci if total_equity is not None and nci is not None else total_equity)
-        )
         if target_owners is not None:
             _check_equal(
                 issues,
@@ -282,6 +282,43 @@ def validate_balance_sheet(
                 affected_statements=affected,
                 severity="warning",
             )
+    elif share_cap is not None and retained is None and target_owners is not None:
+        # Если блок Капитал открыт (есть share_capital и target_owners), но пропущена нераспределенная прибыль/убыток
+        partial_sum = share_cap + treasury + perpetual
+        if abs(partial_sum - target_owners) > max(tolerance, abs(target_owners) * 0.25):
+            issues.append(
+                ValidationIssue(
+                    scope="balance_sheet",
+                    rule_id="bs_missing_retained_earnings",
+                    message=(
+                        "В открытом блоке Капитала отсутствует строка `retained_earnings_and_reserves` "
+                        "(Нераспределенная прибыль / Накопленный убыток), хотя сумма прочих статей сильно расходится с итогом капитала"
+                    ),
+                    severity="error",
+                    expected=target_owners,
+                    actual=partial_sum,
+                    diff=partial_sum - target_owners,
+                    affected_statements=affected,
+                )
+            )
+
+    # 6. Sanity-check: Денежные средства не могут превышать Итого оборотные активы
+    bs_cash = _val(bs.cash_and_equivalents)
+    if bs_cash is not None and cur_assets is not None and bs_cash > cur_assets + tolerance:
+        _check_equal(
+            issues,
+            scope="balance_sheet",
+            rule_id="bs_cash_exceeds_current_assets",
+            description=(
+                "Денежные средства превышают Итого оборотные активы — вероятен сдвиг колонки/строки "
+                "или подстановка чужого числа в закрытую по ПП РФ № 1102 строку"
+            ),
+            expected=cur_assets,
+            actual=bs_cash,
+            tolerance=tolerance,
+            affected_statements=affected,
+            severity="error",
+        )
 
     return issues
 
@@ -325,6 +362,7 @@ def validate_income_statement(
     fin_inc = _val(inc.finance_income)
     fin_exp = _val(inc.finance_expenses)
     assoc = _val(inc.share_of_profit_of_associates)
+    fx_gl = _val(inc.fx_gain_loss)
     other_nonop = _val(inc.other_non_operating_income_expense)
     pbt = _val(inc.profit_before_tax)
 
@@ -372,12 +410,13 @@ def validate_income_statement(
     # Поддерживаем оба стандарта МСФО: когда доля в СП/прочие стоят НИЖЕ операционной прибыли (Газпром)
     # И когда они уже включены ВЫШЕ операционной прибыли (Инкаб и большинство промкомпаний).
     if op_profit is not None and pbt is not None and any(
-        v is not None for v in (fin_inc, fin_exp, assoc, other_nonop)
+        v is not None for v in (fin_inc, fin_exp, assoc, fx_gl, other_nonop)
     ):
         pbt_fin_only = op_profit + (fin_inc or 0.0) + (fin_exp or 0.0)
-        pbt_with_all = pbt_fin_only + (assoc or 0.0) + (other_nonop or 0.0)
+        pbt_with_fx = pbt_fin_only + (fx_gl or 0.0)
+        pbt_with_all = pbt_with_fx + (assoc or 0.0) + (other_nonop or 0.0)
         pbt_with_assoc = pbt_fin_only + (assoc or 0.0)
-        pbt_candidates = [pbt_fin_only, pbt_with_all, pbt_with_assoc]
+        pbt_candidates = [pbt_fin_only, pbt_with_fx, pbt_with_all, pbt_with_assoc]
 
         if all(abs(c - pbt) > tolerance for c in pbt_candidates):
             closest_pbt = min(pbt_candidates, key=lambda c: abs(c - pbt))
@@ -517,6 +556,34 @@ def validate_cash_flow(
     cash_beg = _val(cf.cash_beginning_of_period)
     cash_end = _val(cf.cash_end_of_period)
 
+    # 0. Семантическая защита: `operating_cash_flow` НЕ может быть промежуточной строкой "до уплаты налогов/процентов/изменений ОК"
+    if cf.operating_cash_flow is not None and cf.operating_cash_flow.value is not None:
+        ocf_lbl = (cf.operating_cash_flow.raw_label or "").lower()
+        _SUBTOTAL_MARKERS = (
+            "до уплаты налог",
+            "до уплаты процент",
+            "до изменения рабочего капитала",
+            "до изменений в оборотном капитале",
+            "до изменений оборотного капитала",
+            "без учета изменений",
+            "before income tax",
+            "before tax",
+            "before working capital",
+        )
+        if any(m in ocf_lbl for m in _SUBTOTAL_MARKERS):
+            issues.append(
+                ValidationIssue(
+                    scope="cash_flow",
+                    rule_id="cf_ocf_subtotal_misclassified",
+                    message=(
+                        f"В `operating_cash_flow` ошибочно попала промежуточная строка ({cf.operating_cash_flow.raw_label!r}), "
+                        "а не итоговый чистый операционный денежный поток (если итог закрыт ПП РФ № 1102 — нужно поставить null!)"
+                    ),
+                    severity="error",
+                    affected_statements=affected,
+                )
+            )
+
     # 1. Сверка остатка денежных средств: Начало + OCF + ICF + FCF + FX == Конец
     if (
         cash_beg is not None
@@ -549,6 +616,23 @@ def validate_cash_flow(
                 description="OCF + ICF + FCF (+ FX) != Чистое изменение денежных средств",
                 expected=net_change,
                 actual=sum_with_fx,
+                tolerance=tolerance,
+                affected_statements=affected,
+            )
+
+    # 3. Сверка Начало + Чистое изменение (+ FX) == Конец (работает даже при закрытых OCF/ICF!)
+    if cash_beg is not None and cash_end is not None and net_change is not None:
+        end_no_fx = cash_beg + net_change
+        end_with_fx = cash_beg + net_change + (fx or 0.0)
+        if abs(end_no_fx - cash_end) > tolerance and abs(end_with_fx - cash_end) > tolerance:
+            closest = end_with_fx if abs(end_with_fx - cash_end) <= abs(end_no_fx - cash_end) else end_no_fx
+            _check_equal(
+                issues,
+                scope="cash_flow",
+                rule_id="cf_cash_change_vs_balances",
+                description="ДС на начало + Чистое изменение (+ FX) != ДС на конец периода",
+                expected=cash_end,
+                actual=closest,
                 tolerance=tolerance,
                 affected_statements=affected,
             )
@@ -717,11 +801,17 @@ def validate_cross_statements(
         bs_cash = _val(bs.cash_and_equivalents)
         if cf_cash_end is not None and bs_cash is not None:
             scale_ratio = bs.scale_multiplier / cf.scale_multiplier
+            desc = "Денежные средства на конец периода в ДДС != Денежные средства в Балансе"
+            if bs.is_redacted:
+                desc += (
+                    " (Баланс помечен как закрытый по ПП РФ № 1102 — проверьте, не скрыта ли строка "
+                    "`Денежные средства` в Балансе и не взято ли ошибочно число из чужого столбца/строки!)"
+                )
             _check_equal(
                 issues,
                 scope="cross_statement",
                 rule_id="cross_cf_cash_end_eq_bs_cash",
-                description="Денежные средства на конец периода в ДДС != Денежные средства в Балансе",
+                description=desc,
                 expected=bs_cash * scale_ratio,
                 actual=cf_cash_end,
                 tolerance=tolerance,

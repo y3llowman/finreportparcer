@@ -50,11 +50,11 @@ _PRIMARY_STATEMENT_REGEXES: dict[StatementType, tuple[re.Pattern[str], ...]] = {
         re.compile(r"\bstatement\s+of\s+financial\s+position\b", re.IGNORECASE),
     ),
     "income_statement": (
-        re.compile(r"\bотч[еёо]т\s+о\s+совокупном\s+доходе\b", re.IGNORECASE),
+        re.compile(r"\bотч[еёо]т\s+о\s+(?:прочем\s+)?совокупном\s+доходе\b", re.IGNORECASE),
         re.compile(r"\bотч[еёо]т\s+о\s+прибыли\s+или\s+убытке\b", re.IGNORECASE),
         re.compile(r"\bотч[еёо]т\s+о\s+прибылях\s+и\s+убытках\b", re.IGNORECASE),
         re.compile(r"\bотч[еёо]т\s+о\s+ф[иін]нансовых\s+результатах\b", re.IGNORECASE),
-        re.compile(r"\bstatement\s+of\s+comprehensive\s+income\b", re.IGNORECASE),
+        re.compile(r"\bstatement\s+of\s+(?:other\s+)?comprehensive\s+income\b", re.IGNORECASE),
         re.compile(r"\bconsolidated\s+income\s+statement\b", re.IGNORECASE),
     ),
     "cash_flow": (
@@ -173,20 +173,52 @@ def _detect_primary_by_table_content(full_norm: str) -> StatementType | None:
 
 _REDACTION_MARKERS = (
     "не подлежит раскрытию",
+    "не подлежат раскрытию",
+    "сведения не раскрываются",
+    "информация не раскрывается",
     "доступ к ней ограничен",
+    "доступ к которой ограничен",
     "доступ ограничен в соответствии",
+    "доступ ограничен",
     "раскрытие указанной информации ограничено",
+    "ограничение раскрытия информации",
+    "в неполном объеме",
+    "в неполном объёме",
+    "с изъятиями",
+    "ограничен в соответствии с требованиями законодательства",
+)
+
+_REDACTION_DECREE_RE = re.compile(
+    r"(?:(?:постановлен\w*|пп\s*рф).*?(?:№|n[oоe]?\.?)\s*(?:1102|1587|416|1490))|"
+    r"(?:(?:1102|1587|416|1490).*?(?:огранич|не\s+раскрыв|не\s+подлеж|изъят|неполн))",
+    re.IGNORECASE,
 )
 
 
 def has_redaction_markers(text: str) -> bool:
-    """Определяет, содержит ли страница формы юридическую плашку о скрытии части данных (ПП РФ № 1102)."""
+    """Определяет, содержит ли страница формы юридическую плашку о скрытии части данных (ПП РФ № 1102/1587/416)."""
     norm = _normalize_text(text)
     if any(m in norm for m in _REDACTION_MARKERS):
         return True
-    # Проверка на слитный текст без пробелов из встроенного OCR
+    if _REDACTION_DECREE_RE.search(norm):
+        return True
+    # Проверка на слитный текст без пробелов или OCR-артефакты
     compact = norm.replace(" ", "")
-    return "неподлежитраскрытию" in compact or "доступкнейограничен" in compact
+    return any(
+        token in compact
+        for token in (
+            "неподлежитраскрыт",
+            "неподлежатраскрыт",
+            "сведениянераскрыв",
+            "информациянераскрыв",
+            "доступкнейогранич",
+            "доступкоторойогранич",
+            "раскрытиеуказаннойинформацииогранич",
+            "ограничениераскрытияинформации",
+            "внеполномобъеме",
+            "внеполномобъёме",
+        )
+    )
 
 
 def _is_note_page(markdown: str) -> bool:
@@ -858,6 +890,8 @@ STRICT_MAPPING_SYSTEM_PROMPT = """Ты — высокоточный финанс
 6. Масштаб: `в миллионах российских рублей` -> `currency="RUB"`, `scale_multiplier=1000000.0`; `в тысячах` -> `1000.0`.
 7. Для каждого `MetricItem` сохраняй оригинальный текст строки в `raw_label` и 1-based номер страницы в `page_num`.
 8. Сдвиг строк в OCR-таблицах: если в HTML-таблице заголовок раздела (например, `Капитал` или `Долгосрочные кредиты и займы`) ошибочно содержит числа, а строка `Итого ...` ниже пустая (или наоборот — после `Итого ...` идет безымянная строка с числами), внимательно восстанови соответствие каждой подписи её реальной строке по смыслу и контрольным суммам.
+9. Закрытая/сокращенная отчетность (ПП РФ № 1102 / № 1587 / № 416): если блок строк закрыт плашкой «Информация не подлежит раскрытию...» / «Сведения не раскрываются...», для ВСЕХ закрытых строк ОБЯЗАТЕЛЬНО ставь `null` и выставь `is_redacted = true`! КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО подставлять в закрытую строку число из другого столбца (сравнительного прошлого года), из строки «Итого» или из соседней промежуточной строки (например, НЕ записывай «Потоки... до уплаты налога на прибыль и процентов» в `operating_cash_flow`, если итоговый `operating_cash_flow` закрыт!).
+10. Прочерк в свежем периоде: если в колонке самого свежего периода стоит прочерк `-` / `—` или пустая ячейка, а число есть ТОЛЬКО в сравнительной колонке прошлого периода (например, `Выплаченные дивиденды | — | (10)`), ставь `null` — НИКОГДА не переноси число из прошлого года!
 """
 
 STATEMENT_SCHEMAS: dict[StatementType, type[BaseModel]] = {
@@ -875,8 +909,11 @@ STATEMENT_EXTRA_HINTS: dict[StatementType, str] = {
         "после долгосрочных обязательств — `total_non_current_liabilities`, после капитала акционеров — `equity_attributable_to_owners`."
     ),
     "income_statement": (
-        "Извлеки Отчет о совокупном доходе / ОПУ. "
+        "Извлеки Отчет о прибылях и убытках и Отчет о (прочем) совокупном доходе (ОПУ + ОСД, часто занимают 2 страницы). "
         "Если выделены `Себестоимость` и `Валовая прибыль` — запиши их в `cost_of_sales` и `gross_profit`. "
+        "Если ниже процентных расходов отдельно выделены `Прибыль/(убыток) от курсовых разниц, нетто` и `Прочие финансовые доходы/(расходы), нетто` — "
+        "запиши курсовые разницы в `fx_gain_loss`, а прочие финансовые доходы/расходы в `other_non_operating_income_expense` (не выбрасывай вторую строку!). "
+        "Обязательно перенеси со второй страницы `other_comprehensive_income` и `total_comprehensive_income`. "
         "Расходы в скобках `(2 171 537)` переноси со знаком минус `-2171537.0`. "
         "`basic_eps` (прибыль на акцию) переноси как есть в рублях (например `13.56`)."
     ),
@@ -884,7 +921,9 @@ STATEMENT_EXTRA_HINTS: dict[StatementType, str] = {
         "Извлеки Отчет о движении денежных средств (ДДС). "
         "В `starting_profit` запиши первую числовую строку операционной деятельности (обычно 'Прибыль до налогообложения' или 'Прибыль за период') "
         "и укажи `starting_profit_basis` ('profit_before_tax' или 'net_profit'). "
-        "Обязательно перенеси `operating_cash_flow`, `investing_cash_flow`, `financing_cash_flow`, `cash_beginning_of_period` и `cash_end_of_period`."
+        "ВАЖНО: в `operating_cash_flow` записывай ТОЛЬКО итоговую строку «Чистый денежный поток от/(использованный в) операционной деятельности» ПОСЛЕ уплаты налога на прибыль и процентов! "
+        "НИКОГДА не записывай промежуточную строку «Потоки... до уплаты налога на прибыль и процентов» в `operating_cash_flow` — если итоговый `operating_cash_flow` закрыт ПП РФ № 1102, оставь `operating_cash_flow = null`. "
+        "Обязательно перенеси (если не скрыты) `operating_cash_flow`, `investing_cash_flow`, `financing_cash_flow`, `net_change_in_cash`, `cash_beginning_of_period` и `cash_end_of_period`."
     ),
     "debt_note": (
         "Извлеки Примечание по кредитам и займам. В отчетности встречаются два формата: "
@@ -901,6 +940,8 @@ STATEMENT_EXTRA_HINTS: dict[StatementType, str] = {
 def build_mapping_prompt(
     statement_type: StatementType,
     pages: list[ExtractedPage],
+    *,
+    is_redacted: bool = False,
 ) -> str:
     """Формирует пользовательский промпт со склеенным сырым контентом страниц."""
     page_blocks = [
@@ -909,9 +950,16 @@ def build_mapping_prompt(
     ]
     joined = "\n\n".join(page_blocks)
     hint = STATEMENT_EXTRA_HINTS[statement_type]
+    redacted_notice = (
+        "\n⚠️ ВНИМАНИЕ: НА СТРАНИЦЕ ОБНАРУЖЕНЫ МАРКЕРЫ ЗАКРЫТОЙ ОТЧЕТНОСТИ (ПП РФ № 1102 / № 1587)! "
+        "Установи `is_redacted = true`. Для всех скрытых строк СТРОГО ставь `null` — НЕ подставляй числа "
+        "из сравнительных прошлых лет (2-й/3-й колонки) и НЕ подменяй закрытый итог промежуточной строкой!\n"
+        if is_redacted
+        else ""
+    )
     return (
         f"Форма для извлечения: `{statement_type}`.\n"
-        f"{hint}\n\n"
+        f"{hint}{redacted_notice}\n\n"
         f"Исходные данные страниц отчета:\n\n{joined}"
     )
 
@@ -920,14 +968,17 @@ def map_statement(
     statement_type: StatementType,
     pages: list[ExtractedPage],
     llm_client: LLMClient,
+    *,
+    is_redacted: bool = False,
 ) -> BaseModel:
     """Вызывает LLM со Structured Outputs для маппинга сырых таблиц в Pydantic-схему."""
     schema_cls = STATEMENT_SCHEMAS[statement_type]
-    user_prompt = build_mapping_prompt(statement_type, pages)
+    user_prompt = build_mapping_prompt(statement_type, pages, is_redacted=is_redacted)
     logger.info(
-        "LLM-маппинг формы '%s' со страниц %s...",
+        "LLM-маппинг формы '%s' со страниц %s (is_redacted=%s)...",
         statement_type,
         [p.page_num for p in pages],
+        is_redacted,
     )
     return llm_client.parse_structured(
         system_prompt=STRICT_MAPPING_SYSTEM_PROMPT,
@@ -944,6 +995,11 @@ def map_document(
 ) -> ParsedIFRSReport:
     """Роутит страницы и маппит все найденные формы отчета в `ParsedIFRSReport`."""
     routes = routed_pages if routed_pages is not None else route_pages(extracted_doc.pages)
+
+    # Общедокументный флаг закрытой отчетности (если на основных страницах 1..14 есть плашка ПП РФ № 1102)
+    doc_has_redaction = any(
+        has_redaction_markers(p.markdown) for p in extracted_doc.pages[:14]
+    )
 
     report = ParsedIFRSReport(
         ticker=ticker.upper(),
@@ -964,13 +1020,18 @@ def map_document(
             continue
 
         selected_pages = [extracted_doc.get_page(i) for i in indices]
-        mapped = map_statement(stype, selected_pages, llm_client)  # type: ignore[arg-type]
-        if any(has_redaction_markers(p.markdown) for p in selected_pages):
-            mapped.is_redacted = True  # type: ignore[attr-defined]
+        page_redacted = any(has_redaction_markers(p.markdown) for p in selected_pages)
+        effective_redacted = page_redacted or doc_has_redaction
+        if effective_redacted:
             logger.info(
-                "Форма '%s' содержит маркеры закрытой отчетности (ПП РФ № 1102) -> пропущенные строки будут трактоваться мягко.",
+                "Форма '%s' помечена как закрытая отчетность (ПП РФ № 1102: page=%s, doc=%s) -> передаем инструкцию в LLM и мягкую валидацию пропусков.",
                 stype,
+                page_redacted,
+                doc_has_redaction,
             )
+        mapped = map_statement(stype, selected_pages, llm_client, is_redacted=effective_redacted)  # type: ignore[arg-type]
+        if effective_redacted:
+            mapped.is_redacted = True  # type: ignore[attr-defined]
         setattr(report, stype, mapped)
 
     report.period_end = report.infer_period_end()
