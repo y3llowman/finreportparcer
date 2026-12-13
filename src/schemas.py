@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -427,6 +428,147 @@ class DebtMaturityBucket(BaseModel):
         )
     )
     item: MetricItem = Field(description="Сумма погашения в данном интервале.")
+
+    @field_validator("bucket_key", mode="before")
+    @classmethod
+    def _coerce_bucket_key(cls, value: Any) -> str:
+        return normalize_maturity_bucket_key(str(value or ""))
+
+
+_MATURITY_BUCKET_CANONICAL_LABELS: dict[str, str] = {
+    "less_than_1y": "Срок погашения долга: до 1 года",
+    "1_to_2y": "Срок погашения долга: от 1 до 2 лет",
+    "1_to_3y": "Срок погашения долга: от 1 до 3 лет",
+    "2_to_3y": "Срок погашения долга: от 2 до 3 лет",
+    "2_to_5y": "Срок погашения долга: от 2 до 5 лет",
+    "3_to_5y": "Срок погашения долга: от 3 до 5 лет",
+    "over_5y": "Срок погашения долга: свыше 5 лет",
+}
+
+
+def normalize_maturity_bucket_key(raw_key: str) -> str:
+    """Нормализует ключ интервала погашения долга к закрытому каноническому виду."""
+    low = re.sub(r"[\s\-–—]+", "_", raw_key.strip().lower()).strip("_")
+    low = re.sub(r"^debt_maturity_", "", low)
+    if low in _MATURITY_BUCKET_CANONICAL_LABELS:
+        return low
+    if any(p in low for p in ("less_than_1", "under_1", "up_to_1", "within_1", "до_1", "менее_1", "0_to_1")):
+        return "less_than_1y"
+    if any(p in low for p in ("1_to_2", "1_2", "от_1_до_2", "одного_года_до_двух")):
+        return "1_to_2y"
+    if any(p in low for p in ("1_to_3", "1_3", "от_1_до_3")):
+        return "1_to_3y"
+    if any(p in low for p in ("2_to_3", "2_3", "от_2_до_3")):
+        return "2_to_3y"
+    if any(p in low for p in ("2_to_5", "2_5", "от_2_до_5", "двух_до_пяти")):
+        return "2_to_5y"
+    if any(p in low for p in ("3_to_5", "3_5", "от_3_до_5", "трех_до_пяти")):
+        return "3_to_5y"
+    if any(p in low for p in ("over_5", "more_than_5", "gt_5", "above_5", "свыше_5", "более_5", "свыше_пяти")):
+        return "over_5y"
+    return re.sub(r"[^a-z0-9_]+", "_", low).strip("_") or "other"
+
+
+# Единый канонический русскоязычный справочник наименований всех метрик (1-к-1 с (statement_type, metric_name)).
+# Используется для гарантированной унификации аналитических группировок независимо от формулировок в PDF.
+CANONICAL_METRIC_LABELS: dict[tuple[str, str], str] = {
+    # --- Баланс (balance_sheet) ---
+    ("balance_sheet", "cash_and_equivalents"): "Денежные средства и их эквиваленты",
+    ("balance_sheet", "short_term_financial_assets"): "Краткосрочные финансовые активы",
+    ("balance_sheet", "trade_and_other_receivables_current"): "Краткосрочная торговая и прочая дебиторская задолженность",
+    ("balance_sheet", "inventories"): "Запасы",
+    ("balance_sheet", "other_current_assets"): "Прочие оборотные активы",
+    ("balance_sheet", "total_current_assets"): "Итого оборотные активы",
+    ("balance_sheet", "property_plant_and_equipment"): "Основные средства",
+    ("balance_sheet", "right_of_use_assets"): "Активы в форме права пользования",
+    ("balance_sheet", "goodwill"): "Гудвил",
+    ("balance_sheet", "investments_in_associates_and_jv"): "Инвестиции в ассоциированные организации и СП",
+    ("balance_sheet", "long_term_receivables"): "Долгосрочная дебиторская задолженность",
+    ("balance_sheet", "long_term_financial_assets"): "Долгосрочные финансовые активы",
+    ("balance_sheet", "deferred_tax_assets"): "Отложенные налоговые активы",
+    ("balance_sheet", "other_non_current_assets"): "Прочие внеоборотные активы",
+    ("balance_sheet", "total_non_current_assets"): "Итого внеоборотные активы",
+    ("balance_sheet", "total_assets"): "Итого активы",
+    ("balance_sheet", "trade_and_other_payables"): "Торговая и прочая кредиторская задолженность",
+    ("balance_sheet", "short_term_debt"): "Краткосрочные кредиты и займы",
+    ("balance_sheet", "current_tax_liabilities"): "Текущие обязательства по налогу на прибыль",
+    ("balance_sheet", "other_current_liabilities"): "Прочие краткосрочные обязательства",
+    ("balance_sheet", "total_current_liabilities"): "Итого краткосрочные обязательства",
+    ("balance_sheet", "long_term_debt"): "Долгосрочные кредиты и займы",
+    ("balance_sheet", "provisions_non_current"): "Долгосрочные оценочные обязательства",
+    ("balance_sheet", "deferred_tax_liabilities"): "Отложенные налоговые обязательства",
+    ("balance_sheet", "long_term_lease_liabilities"): "Долгосрочные обязательства по аренде",
+    ("balance_sheet", "other_non_current_liabilities"): "Прочие долгосрочные обязательства",
+    ("balance_sheet", "total_non_current_liabilities"): "Итого долгосрочные обязательства",
+    ("balance_sheet", "total_liabilities"): "Итого обязательства",
+    ("balance_sheet", "share_capital"): "Уставный капитал",
+    ("balance_sheet", "treasury_shares"): "Собственные выкупленные акции",
+    ("balance_sheet", "perpetual_bonds"): "Бессрочные облигации",
+    ("balance_sheet", "retained_earnings_and_reserves"): "Нераспределенная прибыль (убыток) и резервы",
+    ("balance_sheet", "equity_attributable_to_owners"): "Капитал, относящийся к акционерам материнской компании",
+    ("balance_sheet", "non_controlling_interest"): "Неконтролирующие доли участия",
+    ("balance_sheet", "total_equity"): "Итого капитал",
+    ("balance_sheet", "total_liabilities_and_equity"): "Итого капитал и обязательства",
+    # --- ОПУ (income_statement) ---
+    ("income_statement", "revenue"): "Выручка",
+    ("income_statement", "cost_of_sales"): "Себестоимость продаж",
+    ("income_statement", "gross_profit"): "Валовая прибыль",
+    ("income_statement", "operating_expenses"): "Операционные расходы (коммерческие и административные)",
+    ("income_statement", "impairment_loss_financial_assets"): "Убыток от обесценения финансовых активов",
+    ("income_statement", "other_operating_income_expense"): "Прочие операционные доходы (расходы), нетто",
+    ("income_statement", "operating_profit"): "Операционная прибыль (убыток)",
+    ("income_statement", "finance_income"): "Финансовые (процентные) доходы",
+    ("income_statement", "finance_expenses"): "Финансовые (процентные) расходы",
+    ("income_statement", "share_of_profit_of_associates"): "Доля в прибыли (убытке) ассоциированных организаций и СП",
+    ("income_statement", "fx_gain_loss"): "Прибыль (убыток) от курсовых разниц, нетто",
+    ("income_statement", "other_non_operating_income_expense"): "Прочие неоперационные доходы (расходы), нетто",
+    ("income_statement", "profit_before_tax"): "Прибыль (убыток) до налогообложения",
+    ("income_statement", "current_income_tax"): "Текущий налог на прибыль",
+    ("income_statement", "deferred_income_tax"): "Отложенный налог на прибыль",
+    ("income_statement", "income_tax_expense"): "Налог на прибыль (расход / доход)",
+    ("income_statement", "net_profit"): "Чистая прибыль (убыток) за период",
+    ("income_statement", "net_profit_attributable_to_owners"): "Чистая прибыль, относящаяся к акционерам материнской компании",
+    ("income_statement", "net_profit_nci"): "Чистая прибыль, относящаяся к неконтролирующим долям участия",
+    ("income_statement", "other_comprehensive_income"): "Прочий совокупный доход (расход), нетто",
+    ("income_statement", "total_comprehensive_income"): "Итого совокупный доход (расход) за период",
+    ("income_statement", "basic_eps"): "Базовая прибыль (убыток) на акцию, руб.",
+    ("income_statement", "diluted_eps"): "Разводненная прибыль (убыток) на акцию, руб.",
+    # --- ДДС (cash_flow) ---
+    ("cash_flow", "starting_profit"): "Прибыль (убыток) до налогообложения (старт ДДС)",
+    ("cash_flow", "depreciation_and_amortization"): "Амортизация",
+    ("cash_flow", "operating_cf_before_working_capital"): "Операционный ДДС до изменений оборотного капитала",
+    ("cash_flow", "operating_cash_flow"): "Чистые денежные потоки от операционной деятельности",
+    ("cash_flow", "capex"): "Капитальные вложения (приобретение ОС и НМА)",
+    ("cash_flow", "investing_cash_flow"): "Чистые денежные потоки от инвестиционной деятельности",
+    ("cash_flow", "proceeds_from_borrowings"): "Поступления от привлечения кредитов и займов",
+    ("cash_flow", "repayment_of_borrowings"): "Погашение кредитов и займов",
+    ("cash_flow", "dividends_paid"): "Уплаченные дивиденды",
+    ("cash_flow", "interest_paid"): "Уплаченные проценты",
+    ("cash_flow", "financing_cash_flow"): "Чистые денежные потоки от финансовой деятельности",
+    ("cash_flow", "fx_effect_on_cash"): "Влияние изменений валютных курсов на денежные средства",
+    ("cash_flow", "net_change_in_cash"): "Чистое изменение денежных средств и их эквивалентов",
+    ("cash_flow", "cash_beginning_of_period"): "Денежные средства и их эквиваленты на начало периода",
+    ("cash_flow", "cash_end_of_period"): "Денежные средства и их эквиваленты на конец периода",
+    # --- Примечание по долгу (debt_note) ---
+    ("debt_note", "total_long_term_debt_gross"): "Итого долгосрочные кредиты и займы (брутто)",
+    ("debt_note", "current_portion_of_long_term_debt"): "Текущая часть долгосрочной задолженности по кредитам и займам",
+    ("debt_note", "total_long_term_debt_net"): "Долгосрочные кредиты и займы (нетто)",
+    ("debt_note", "fixed_rate_debt"): "Кредиты и займы с фиксированной процентной ставкой",
+    ("debt_note", "floating_rate_debt"): "Кредиты и займы с плавающей процентной ставкой",
+}
+
+
+def get_canonical_label(statement_type: str, metric_name: str) -> str:
+    """Возвращает единое каноническое русскоязычное наименование для `(statement_type, metric_name)`."""
+    key = (statement_type, metric_name)
+    if key in CANONICAL_METRIC_LABELS:
+        return CANONICAL_METRIC_LABELS[key]
+    if metric_name.startswith("debt_maturity_"):
+        bucket = normalize_maturity_bucket_key(metric_name)
+        return _MATURITY_BUCKET_CANONICAL_LABELS.get(
+            bucket, f"Срок погашения долга ({bucket})"
+        )
+    return metric_name
 
 
 class DebtNote(StatementHeader):

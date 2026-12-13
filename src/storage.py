@@ -14,8 +14,10 @@ import pandas as pd
 from src.schemas import (
     PER_SHARE_METRICS,
     ParsedIFRSReport,
+    get_canonical_label,
     iter_statement_metrics,
 )
+from src.text_repair import normalize_raw_label
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +43,7 @@ CREATE TABLE IF NOT EXISTS financial_metrics (
     publication_date TEXT NOT NULL,
     statement_type TEXT NOT NULL,
     metric_name TEXT NOT NULL,
+    canonical_label TEXT,
     value_rub REAL,
     raw_label TEXT,
     page_num INTEGER,
@@ -80,7 +83,7 @@ def _infer_period_months(statement_type: str, stmt_obj: object, period_end: str)
 
 
 def _migrate_schema_if_needed(conn: sqlite3.Connection) -> None:
-    """Мягкая миграция существующей БД: добавляет `period_months`, `period_type`, `file_hash`, если их ещё нет."""
+    """Мягкая миграция существующей БД: добавляет `period_months`, `period_type`, `file_hash`, `canonical_label`."""
     existing_cols = {
         row[1] for row in conn.execute("PRAGMA table_info(financial_metrics)").fetchall()
     }
@@ -90,6 +93,8 @@ def _migrate_schema_if_needed(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE financial_metrics ADD COLUMN period_type TEXT DEFAULT 'instant'")
     if "file_hash" not in existing_cols:
         conn.execute("ALTER TABLE financial_metrics ADD COLUMN file_hash TEXT")
+    if "canonical_label" not in existing_cols:
+        conn.execute("ALTER TABLE financial_metrics ADD COLUMN canonical_label TEXT")
 
 
 def init_db(db_path: str | Path) -> Path:
@@ -211,6 +216,13 @@ def save_report_pit(
                 continue
             multiplier = 1.0 if metric_name in PER_SHARE_METRICS else scale
             value_rub = float(item.value) * multiplier
+            canonical_label = get_canonical_label(statement_type, metric_name)
+            clean_raw_label = normalize_raw_label(
+                item.raw_label,
+                statement_type=statement_type,
+                metric_name=metric_name,
+                canonical_label=canonical_label,
+            )
             rows_to_insert.append(
                 (
                     ticker,
@@ -220,8 +232,9 @@ def save_report_pit(
                     publication_date,
                     statement_type,
                     metric_name,
+                    canonical_label,
                     value_rub,
-                    item.raw_label,
+                    clean_raw_label,
                     int(item.page_num),
                     source_name,
                     report.file_hash,
@@ -235,18 +248,50 @@ def save_report_pit(
         return 0
 
     with sqlite3.connect(str(db_path)) as conn:
+        # Идемпотентная защита от повторной вставки того же снимка (при сохранении append-only для новых publication_date)
+        existing_keys = set(
+            conn.execute(
+                """
+                SELECT ticker, period_end, COALESCE(period_months, 0), publication_date,
+                       statement_type, metric_name, COALESCE(file_hash, '')
+                FROM financial_metrics
+                WHERE ticker = ? AND publication_date = ?
+                """,
+                (ticker, publication_date),
+            ).fetchall()
+        )
+        deduped_rows: list[tuple] = []
+        seen_in_batch: set[tuple] = set()
+        for row in rows_to_insert:
+            key = (row[0], row[1], row[2], row[4], row[5], row[6], row[12] or "")
+            if key in existing_keys or key in seen_in_batch:
+                continue
+            seen_in_batch.add(key)
+            deduped_rows.append(row)
+
+        if not deduped_rows:
+            logger.info(
+                "Point-in-Time запись пропущена (все %d строк уже существуют для ticker=%s, pub_date=%s).",
+                len(rows_to_insert),
+                ticker,
+                publication_date,
+            )
+            return 0
+
         conn.executemany(
             """
             INSERT INTO financial_metrics (
                 ticker, period_end, period_months, period_type,
-                publication_date, statement_type, metric_name, value_rub,
-                raw_label, page_num, source_file, file_hash,
+                publication_date, statement_type, metric_name, canonical_label,
+                value_rub, raw_label, page_num, source_file, file_hash,
                 validation_status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            rows_to_insert,
+            deduped_rows,
         )
         conn.commit()
+
+    rows_to_insert = deduped_rows
 
     logger.info(
         "Point-in-Time запись в %s: добавлено %d строк (ticker=%s, period=%s, pub_date=%s, status=%s).",
@@ -305,6 +350,7 @@ def load_panel(
                 publication_date,
                 statement_type,
                 metric_name,
+                canonical_label,
                 value_rub,
                 raw_label,
                 page_num,
@@ -326,6 +372,7 @@ def load_panel(
             publication_date,
             statement_type,
             metric_name,
+            canonical_label,
             value_rub,
             raw_label,
             page_num,
@@ -442,3 +489,78 @@ def export_panel(
 
     logger.info("Экспортировано %d строк (%s) -> %s", len(df), fmt, out)
     return out
+
+
+def canonicalize_and_deduplicate_db(db_path: str | Path) -> dict[str, int]:
+    """Унифицирует `canonical_label` / `raw_label` и удаляет точные дубликаты одного и того же снимка в SQLite.
+
+    Не удаляет легитимные Point-in-Time ревизии с разными `publication_date` и разными `file_hash`,
+    но удаляет повторные вставки одного и того же отчёта (`same ticker, period_end, period_months,
+    publication_date, statement_type, metric_name, file_hash`).
+    """
+    path = Path(db_path)
+    if not path.exists():
+        raise FileNotFoundError(f"База данных не найдена: {path}")
+
+    init_db(path)
+    updated_labels = 0
+    deleted_dups = 0
+
+    with sqlite3.connect(str(path)) as conn:
+        conn.row_factory = sqlite3.Row
+
+        # 1. Удаляем точные дубликаты одного и того же снимка (оставляем самую свежую запись `MAX(id)`)
+        dup_ids = [
+            r[0]
+            for r in conn.execute(
+                """
+                WITH ranked AS (
+                    SELECT id,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY ticker, period_end, COALESCE(period_months, 0),
+                                            publication_date, statement_type, metric_name,
+                                            COALESCE(file_hash, '')
+                               ORDER BY id DESC
+                           ) AS rn
+                    FROM financial_metrics
+                )
+                SELECT id FROM ranked WHERE rn > 1
+                """
+            ).fetchall()
+        ]
+        if dup_ids:
+            conn.executemany("DELETE FROM financial_metrics WHERE id = ?", [(i,) for i in dup_ids])
+            deleted_dups = len(dup_ids)
+
+        # 2. Проставляем `canonical_label` и нормализуем `raw_label` на всех строках
+        rows = conn.execute(
+            "SELECT id, statement_type, metric_name, canonical_label, raw_label FROM financial_metrics"
+        ).fetchall()
+        updates: list[tuple[str, str, int]] = []
+        for r in rows:
+            canon = get_canonical_label(r["statement_type"], r["metric_name"])
+            clean_raw = normalize_raw_label(
+                r["raw_label"],
+                statement_type=r["statement_type"],
+                metric_name=r["metric_name"],
+                canonical_label=canon,
+            )
+            if r["canonical_label"] != canon or r["raw_label"] != clean_raw:
+                updates.append((canon, clean_raw, int(r["id"])))
+
+        if updates:
+            conn.executemany(
+                "UPDATE financial_metrics SET canonical_label = ?, raw_label = ? WHERE id = ?",
+                updates,
+            )
+            updated_labels = len(updates)
+
+        conn.commit()
+
+    logger.info(
+        "Унификация БД %s завершена: обновлено меток=%d, удалено дубликатов=%d.",
+        path,
+        updated_labels,
+        deleted_dups,
+    )
+    return {"updated_labels": updated_labels, "deleted_duplicates": deleted_dups}

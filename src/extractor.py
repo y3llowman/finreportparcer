@@ -26,6 +26,7 @@ from src.text_repair import (
     detect_edge_clipping_from_json,
     repair_clipped_markdown,
     repair_shifted_html_tables,
+    resolve_hierarchical_table_labels,
 )
 
 logger = logging.getLogger(__name__)
@@ -707,6 +708,9 @@ def _run_paddle_ocr_on_scans(
                                     "Стр. %d: клиппинг ПРАВОГО края — проверьте правую числовую колонку!",
                                     page_num,
                                 )
+                    part_md, n_hier = resolve_hierarchical_table_labels(part_md)
+                    if n_hier > 0:
+                        logger.debug("Стр. %d: развернуто %d иерархических подзаголовков.", page_num, n_hier)
                     page_md_parts.append(part_md)
 
                 combined = "\n\n".join(p for p in page_md_parts if p).strip()
@@ -824,6 +828,8 @@ def _try_load_from_cache(
                         page_num,
                         n_shift_fix,
                     )
+            if markdown:
+                markdown, _ = resolve_hierarchical_table_labels(markdown)
             pages.append(
                 ExtractedPage(
                     page_idx=int(item["page_idx"]),

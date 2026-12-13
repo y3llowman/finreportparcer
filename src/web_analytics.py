@@ -42,6 +42,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = REPO_ROOT / "data" / "ifrs_pit.sqlite"
 MOEX_CACHE_DIR = REPO_ROOT / "data" / "moex_cache"
 
+NIECHES = {
+    'finance': ['SBER', 'VTBR'],
+    'gas': ['GAZP']
+}
+
 # Справочник профилей известных тикеров (для любого нового тикера в БД автоматически строится дефолтный профиль)
 TICKER_PROFILES: dict[str, dict[str, Any]] = {
     "INCB": {

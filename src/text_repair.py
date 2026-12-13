@@ -727,3 +727,440 @@ def repair_shifted_html_tables(markdown: str) -> tuple[str, int]:
 
     repaired = _HTML_TABLE_RE.sub(_replace_table, markdown)
     return repaired, total_fixes
+
+
+# =================================== HIERARCHICAL SUBHEADING RESOLUTION ===
+
+_BREAKDOWN_PARENT_RE = re.compile(
+    r"^(?:поступления|платежи)\s*[-–—]?\s*всего\b",
+    re.IGNORECASE,
+)
+_DATE_CELL_RE = re.compile(
+    r"(?:20\d{2}\s*г?\.?|\b(?:январ|феврал|март|апрел|ма[йя]|июн|июл|август|сентябр|октябр|ноябр|декабр)[а-яё]*\b)",
+    re.IGNORECASE,
+)
+_NON_CHILD_BOILERPLATE_RE = re.compile(
+    r"^(?:на\s+рынке\s+ценных|к\s+ней\s+ограничен|доступ\s+к\s+ней|соответствии\s+с|"
+    r"требованиями\s+законодательства|законодательства\s+рф|российской\s+федерации|"
+    r"раскрытию\s+на\s+рынке|ограничен\s+в\s+соответствии|постановлениями\s+правительства|"
+    r"за\s+(?:три|шесть|девять|\d+)\s+месяц|закончивших|неаудированн|пересмотрено|"
+    r"консолидированной\s+финансовой|промежуточной\s+сокращенной|примечания\s+являются|"
+    r"тыс\.\s*руб|млн\s*руб|в\s+(?:тыс|млн|руб))",
+    re.IGNORECASE,
+)
+_DASH_OR_NUM_CELL_RE = re.compile(r"^[\s\d,.\-–—()+]+$")
+
+# Контекстные префиксы для сиротских строчных raw_label (страховка на уровне сохранения в БД)
+_LOWERCASE_METRIC_CONTEXT_PREFIX: dict[tuple[str, str], str] = {
+    ("income_statement", "net_profit_attributable_to_owners"): "Чистая прибыль, приходящаяся на:",
+    ("income_statement", "net_profit_nci"): "Чистая прибыль, приходящаяся на:",
+    ("cash_flow", "capex"): "Платежи - всего:",
+    ("cash_flow", "proceeds_from_borrowings"): "Поступления - всего:",
+    ("cash_flow", "repayment_of_borrowings"): "Платежи - всего:",
+    ("cash_flow", "interest_paid"): "Платежи - всего:",
+    ("cash_flow", "dividends_paid"): "Платежи - всего:",
+    ("debt_note", "current_portion_of_long_term_debt"): "За вычетом текущей части",
+    ("debt_note", "debt_maturity_less_than_1y"): "Срок погашения долга:",
+    ("debt_note", "debt_maturity_1_to_2y"): "Срок погашения долга:",
+    ("debt_note", "debt_maturity_1_to_3y"): "Срок погашения долга:",
+    ("debt_note", "debt_maturity_2_to_3y"): "Срок погашения долга:",
+    ("debt_note", "debt_maturity_2_to_5y"): "Срок погашения долга:",
+    ("debt_note", "debt_maturity_3_to_5y"): "Срок погашения долга:",
+    ("debt_note", "debt_maturity_over_5y"): "Срок погашения долга:",
+}
+
+# Детерминированный словарь частых OCR-опечаток в названиях статей МСФО/РСБУ
+_OCR_RAW_LABEL_FIXES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bматери[иоа]нск(ой|ая|ую|ие|их)\b", re.IGNORECASE), r"материнск\1"),
+    (re.compile(r"\bматерианной\b", re.IGNORECASE), "материнской"),
+    (re.compile(r"\bвексия\b", re.IGNORECASE), "векселя"),
+    (re.compile(r"\bпредоплага\b", re.IGNORECASE), "предоплата"),
+    (re.compile(r"\bакцнонер(ам|ов|ы)\b", re.IGNORECASE), r"акционер\1"),
+    (re.compile(r"\bакуию\b", re.IGNORECASE), "акцию"),
+    (re.compile(r"\bчистыде\b", re.IGNORECASE), "Чистые"),
+    (re.compile(r"\bпо\s+налогом\b", re.IGNORECASE), "по налогам"),
+    (re.compile(r"\bв\s+форма\s+права\b", re.IGNORECASE), "в форме права"),
+    (re.compile(r"\bразводнения\s+прибыль\b", re.IGNORECASE), "разводненная прибыль"),
+    (re.compile(r"\bразводенная\b", re.IGNORECASE), "разводненная"),
+    (re.compile(r"\bнеконтрольные\s+доли\b", re.IGNORECASE), "неконтролирующие доли"),
+    (
+        re.compile(r"денежные\s+средств\s+на\s+привод\s+на\s+конец\s+периода", re.IGNORECASE),
+        "Денежные средства и их эквиваленты на конец периода",
+    ),
+    (re.compile(r"\bприходящийся\s+на:", re.IGNORECASE), "приходящаяся на:"),
+)
+
+
+def _strip_md_decorations(text: str) -> str:
+    clean = re.sub(r"<br\s*/?>", " ", text, flags=re.IGNORECASE)
+    clean = re.sub(r"[*_`]+", "", clean)
+    return re.sub(r"\s+", " ", clean).strip()
+
+
+def _first_alpha_char(text: str) -> str:
+    for ch in text:
+        if ch.isalpha():
+            return ch
+    return ""
+
+
+def _starts_with_lower(text: str) -> bool:
+    s = _strip_md_decorations(text).lstrip("([«\"'•-–— ")
+    if not s:
+        return False
+    ch = _first_alpha_char(s[:3])
+    return bool(ch) and ch.islower()
+
+
+def _starts_with_upper(text: str) -> bool:
+    s = _strip_md_decorations(text).lstrip("([«\"' ")
+    if not s:
+        return False
+    ch = _first_alpha_char(s[:3])
+    return bool(ch) and ch.isupper()
+
+
+def _row_has_data_values(cells: list[str]) -> bool:
+    """True, если справа от названия строки есть хотя бы одно число (не только номер примечания)."""
+    if len(cells) < 2:
+        return False
+    for c in cells[1:]:
+        s = _strip_md_decorations(c)
+        if s and _HAS_NUMBER_RE.search(s) and _DASH_OR_NUM_CELL_RE.match(s):
+            return True
+    return False
+
+
+def _row_has_dash_or_value(cells: list[str]) -> bool:
+    """True, если справа от названия строки есть число или прочерк `-` / `—` (типично для строк таблицы)."""
+    if len(cells) < 2:
+        return False
+    for c in cells[1:]:
+        s = _strip_md_decorations(c)
+        if not s:
+            continue
+        if s in ("-", "–", "—"):
+            return True
+        if _HAS_NUMBER_RE.search(s) and _DASH_OR_NUM_CELL_RE.match(s):
+            return True
+    return False
+
+
+def _row_has_date_headers(cells: list[str]) -> bool:
+    if len(cells) < 2:
+        return False
+    return any(_DATE_CELL_RE.search(_strip_md_decorations(c)) for c in cells[1:])
+
+
+def _is_pure_section_header(label: str) -> bool:
+    low = _norm_cell_label(_strip_md_decorations(label))
+    if low in _SECTION_HEADER_LABELS:
+        return True
+    return low in {
+        "прочий совокупный доход",
+        "выручка по договорам с покупателями",
+        "активы и обязательства",
+    }
+
+
+def _resolve_table_rows_hierarchy(rows: list[list[str]]) -> tuple[list[list[str]], int]:
+    """Разворачивает иерархические подзаголовки и переносы строк внутри разобранной таблицы `rows`.
+
+    Обрабатывает три подтверждённых на реальных МСФО/РСБУ PDF паттерна:
+    1. Перенос хвоста строки вниз: предыдущая строка с числами + следующая строчная без чисел
+       (`Доля в прибыли ассоциированной | (11 476)` + `компании | |`).
+    2. Перенос начала строки вверх: заглавная строка без `:` и без чисел + следующая строчная с числами
+       (`За вычетом текущей части` + `долгосрочной задолженности по кредитам и займам | (1 015 372)`).
+    3. Иерархический родитель + строчные подпункты:
+       - родитель с `:` без чисел (`Чистая прибыль, приходящаяся на:` -> `участников материнской компании`),
+       - агрегатный заголовок (`Поступления - всего` / `Платежи - всего` -> `процентов по долговым обязательствам`),
+       - заголовок таблицы с датами справа (`Срок погашения кредитов и займов... | 31 марта | 31 декабря` -> `от одного года до двух лет`).
+    """
+    if len(rows) < 2:
+        return rows, 0
+
+    out: list[list[str]] = []
+    active_parent: str | None = None
+    fixes = 0
+    i = 0
+
+    while i < len(rows):
+        row = list(rows[i])
+        raw_label = row[0] if row else ""
+        label = _strip_md_decorations(raw_label)
+        has_vals = _row_has_data_values(row)
+        has_val_or_dash = _row_has_dash_or_value(row)
+
+        # Пустая строка названия (например, безымянная строка-итог `| | 270 169 | 233 676 |`) -> сбрасываем родителя
+        if not label:
+            # Не сбрасываем родителя на второй строке шапки дат (`| | 2026 года | 2025 года |`)
+            if not _row_has_date_headers(row):
+                active_parent = None
+            out.append(row)
+            i += 1
+            continue
+
+        # Паттерн 1: строчное продолжение БЕЗ чисел и прочерков сразу после строки с числами
+        if (
+            _starts_with_lower(label)
+            and not has_val_or_dash
+            and not _NON_CHILD_BOILERPLATE_RE.match(label)
+            and out
+            and _strip_md_decorations(out[-1][0])
+            and _row_has_dash_or_value(out[-1])
+        ):
+            prev_lbl = _strip_md_decorations(out[-1][0])
+            out[-1][0] = f"{prev_lbl} {label}"
+            fixes += 1
+            i += 1
+            continue
+
+        # Паттерн 2: заглавная строка БЕЗ `:` и БЕЗ чисел, не заголовок раздела -> следующая строчная с числами
+        if (
+            _starts_with_upper(label)
+            and not label.endswith(":")
+            and not has_val_or_dash
+            and not _is_pure_section_header(label)
+            and not _row_has_date_headers(row)
+            and i + 1 < len(rows)
+        ):
+            nxt = rows[i + 1]
+            nxt_label = _strip_md_decorations(nxt[0]) if nxt else ""
+            if (
+                _starts_with_lower(nxt_label)
+                and _row_has_dash_or_value(nxt)
+                and not _NON_CHILD_BOILERPLATE_RE.match(nxt_label)
+            ):
+                merged = list(nxt)
+                merged[0] = f"{label} {nxt_label}"
+                out.append(merged)
+                active_parent = None
+                fixes += 1
+                i += 2
+                continue
+
+        # Паттерн 3: строчная дочерняя строка под активным родителем
+        if (
+            active_parent is not None
+            and _starts_with_lower(label)
+            and has_val_or_dash
+            and not _NON_CHILD_BOILERPLATE_RE.match(label)
+        ):
+            if active_parent.endswith(":"):
+                row[0] = f"{active_parent} {label}"
+            else:
+                row[0] = f"{active_parent}: {label}"
+            out.append(row)
+            fixes += 1
+            i += 1
+            continue
+
+        # Обновление состояния `active_parent` на заглавных строках
+        if _starts_with_upper(label):
+            if label.endswith(":") and not has_vals:
+                active_parent = label
+            elif _BREAKDOWN_PARENT_RE.match(label):
+                active_parent = label.rstrip(":").strip()
+            elif _row_has_date_headers(row) and not has_vals and len(label) >= 8:
+                active_parent = label.rstrip(":").strip()
+            else:
+                active_parent = None
+
+        out.append(row)
+        i += 1
+
+    return out, fixes
+
+
+def _resolve_html_table_hierarchy(table_html: str) -> tuple[str, int]:
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(table_html, "html.parser")
+    tbl = soup.find("table")
+    if tbl is None:
+        return table_html, 0
+
+    raw_rows: list[list[str]] = []
+    for tr in tbl.find_all("tr"):
+        cells = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
+        raw_rows.append(cells)
+
+    resolved, fixes = _resolve_table_rows_hierarchy(raw_rows)
+    if fixes == 0:
+        return table_html, 0
+    return _render_html_table(resolved), fixes
+
+
+def _is_pipe_separator_line(line: str) -> bool:
+    s = line.strip()
+    if "|" not in s:
+        return False
+    inner = s.replace("|", "").replace("-", "").replace(":", "").replace(" ", "")
+    return inner == "" and "-" in s
+
+
+def _resolve_pipe_tables_hierarchy(text: str) -> tuple[str, int]:
+    """Применяет иерархическое разрешение подзаголовков к Markdown/координатным таблицам с `|`."""
+    lines = text.splitlines()
+    out_lines: list[str] = []
+    total_fixes = 0
+
+    i = 0
+    n = len(lines)
+    while i < n:
+        ln = lines[i]
+        # Собираем непрерывный блок таблицы (строки с `|` ИЛИ одиночные заглавные заголовки `...:` прямо перед строкой с `|`)
+        is_tbl_line = "|" in ln and not _is_pipe_separator_line(ln)
+        is_colon_lead = (
+            "|" not in ln
+            and ln.strip().endswith(":")
+            and _starts_with_upper(ln.strip())
+            and i + 1 < n
+            and "|" in lines[i + 1]
+        )
+        if not is_tbl_line and not is_colon_lead:
+            out_lines.append(ln)
+            i += 1
+            continue
+
+        # Собираем блок таблицы (сохраняя стиль: bordered `| a | b |` или bare `a | b | c`)
+        block_lines: list[str] = []
+        while i < n:
+            cur = lines[i]
+            if "|" in cur:
+                block_lines.append(cur)
+                i += 1
+            elif (
+                cur.strip().endswith(":")
+                and _starts_with_upper(cur.strip())
+                and i + 1 < n
+                and "|" in lines[i + 1]
+            ):
+                block_lines.append(cur)
+                i += 1
+            else:
+                break
+
+        # Пропускаем разделители `|---|---|`, преобразуя остальное в rows
+        sep_positions: dict[int, str] = {}
+        parsed_rows: list[list[str]] = []
+        row_bordered: list[bool] = []
+        for idx_b, bln in enumerate(block_lines):
+            if _is_pipe_separator_line(bln):
+                sep_positions[len(parsed_rows)] = bln
+                continue
+            s = bln.strip()
+            bordered = s.startswith("|") and s.endswith("|")
+            if bordered:
+                cells = [c.strip() for c in s[1:-1].split("|")]
+            elif "|" in s:
+                cells = [c.strip() for c in s.split("|")]
+            else:
+                cells = [s]
+            parsed_rows.append(cells)
+            row_bordered.append(bordered)
+
+        resolved_rows, fixes = _resolve_table_rows_hierarchy(parsed_rows)
+        if fixes == 0:
+            out_lines.extend(block_lines)
+            continue
+
+        total_fixes += fixes
+        use_bordered = any(row_bordered)
+        # Если в блоке была строка-разделитель `|---|---|`, вставляем её после первой строки
+        has_sep = bool(sep_positions)
+        sep_str = next(iter(sep_positions.values()), "")
+        for r_idx, cells in enumerate(resolved_rows):
+            if has_sep and r_idx == 1 and sep_str:
+                out_lines.append(sep_str)
+            if use_bordered:
+                out_lines.append("|" + "|".join(cells) + "|")
+            else:
+                out_lines.append(" | ".join(cells))
+
+    rebuilt = "\n".join(out_lines)
+    if text.endswith("\n"):
+        rebuilt += "\n"
+    return rebuilt, total_fixes
+
+
+def resolve_hierarchical_table_labels(markdown: str) -> tuple[str, int]:
+    """Разворачивает иерархические строчные подзаголовки и переносы строк в HTML и Markdown таблицах.
+
+    Запускается до LLM-маппинга: каждая подстрока вроде `участников материнской компании`
+    или `процентов по долговым обязательствам` получает полный контекст родителя
+    (`Чистая прибыль, приходящаяся на: участников материнской компании`,
+    `Платежи - всего: процентов по долговым обязательствам`).
+    """
+    if not markdown:
+        return markdown, 0
+
+    total_fixes = 0
+
+    # 1. HTML-таблицы (PaddleOCRVL)
+    if "<table" in markdown.lower():
+        def _repl_html(match: re.Match[str]) -> str:
+            nonlocal total_fixes
+            fixed_html, n_fix = _resolve_html_table_hierarchy(match.group(0))
+            total_fixes += n_fix
+            return fixed_html
+
+        markdown = _HTML_TABLE_RE.sub(_repl_html, markdown)
+
+    # 2. Markdown / координатные pipe-таблицы (`pymupdf4llm` и `PaddleOCR PP-OCRv5`)
+    if "|" in markdown:
+        markdown, pipe_fixes = _resolve_pipe_tables_hierarchy(markdown)
+        total_fixes += pipe_fixes
+
+    return markdown, total_fixes
+
+
+def normalize_raw_label(
+    raw_label: str | None,
+    *,
+    statement_type: str = "",
+    metric_name: str = "",
+    canonical_label: str = "",
+) -> str:
+    """Нормализует `raw_label` перед записью в БД: чистит OCR-опечатки, регистр, пробелы и строчные сироты.
+
+    - Не подменяет исходную формулировку отчёта на каноническую без необходимости — сохраняет
+      аудит-след к PDF, но гарантирует отсутствие пустых строк, явных OCR-опечаток и оборванных
+      строчных подзаголовков без родительского контекста.
+    """
+    text = _strip_md_decorations(str(raw_label or ""))
+    # Запятая без пробела перед словом (`акцию,причитающийся` -> `акцию, причитающийся`)
+    text = re.sub(r",([а-яёА-ЯЁa-zA-Z])", r", \1", text)
+    text = re.sub(r"\s+", " ", text).strip()
+
+    if not text:
+        return canonical_label
+
+    # 1. Исправление известных OCR-опечаток
+    for pat, repl in _OCR_RAW_LABEL_FIXES:
+        text = pat.sub(repl, text)
+
+    # 2. ALL-CAPS заголовки (`ИТОГО АКТИВЫ` -> `Итого активы`)
+    letters = [c for c in text if c.isalpha()]
+    if len(letters) >= 5 and all(c.isupper() for c in letters):
+        text = text[0].upper() + text[1:].lower()
+
+    # 3. Если строка всё ещё начинается со строчной буквы (оборванный подзаголовок) —
+    #    восстанавливаем родительский контекст по `(statement_type, metric_name)` или капитализируем
+    if _starts_with_lower(text):
+        if (
+            statement_type == "income_statement"
+            and metric_name in ("net_profit_attributable_to_owners", "net_profit_nci")
+            and text.lower().startswith(("акционерам", "неконтролирующим долям", "участникам"))
+        ):
+            prefix = "Прибыль за период, причитающаяся:"
+        else:
+            prefix = _LOWERCASE_METRIC_CONTEXT_PREFIX.get((statement_type, metric_name))
+        if prefix:
+            if not text.lower().startswith(prefix.lower().rstrip(":")):
+                text = f"{prefix} {text}"
+        else:
+            # Нарративная выдержка из текста примечания (например, `кредиты и займы с фиксированной ставкой...`)
+            text = text[0].upper() + text[1:]
+
+    return text
